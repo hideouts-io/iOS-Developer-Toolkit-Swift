@@ -513,7 +513,7 @@ final class EvidenceFinalizationUITests: XCTestCase {
         try require(outcome.frame.width > 0 && outcome.frame.height > 0 && app.windows.firstMatch.frame.contains(outcome.frame) && outcome.isHittable, "The actual journal outcome is not rendered and reachable in its window.")
         let renderedOutcome = try textValue(outcome)
         if scenario == .complete || scenario == .stoppedEarly {
-            try require(!app.descendants(matching: .any)["error-sheet"].exists, "An unexpected native error is presented.")
+            try require(app.sheets.count == 0, "An unexpected native sheet is presented.")
             try require(receipt.presentedErrorMessage == nil, "The App recorded an unexpected presented error.")
         } else {
             try require(receipt.presentedErrorMessage?.isEmpty == false, "The real operation did not record its presented error.")
@@ -530,29 +530,29 @@ final class EvidenceFinalizationUITests: XCTestCase {
         try validateOwnedDirectory(owned)
         let caseFolder = try caseFolder(for: receipt, under: root)
         let captured = try inspectCase(caseFolder, scenario: scenario, receipt: receipt)
-        let destination = try resultFolder(for: scenario)
-        try makePrivateDirectory(destination.appendingPathComponent("case", isDirectory: true))
-        try makePrivateDirectory(destination.appendingPathComponent("case/snapshots", isDirectory: true))
-        var files: [FileReceipt] = []
-        for (name, data) in captured.sorted(by: { $0.key < $1.key }) {
-            try writeNew(data, to: destination.appendingPathComponent("case/\(name)"))
-            files.append(FileReceipt(path: name, bytes: data.count, sha256: hash(data)))
+        let files: [FileReceipt] = captured.sorted(by: { $0.key < $1.key }).map { name, data in
+            FileReceipt(path: name, bytes: data.count, sha256: hash(data))
         }
-        try writeNew(appReceiptData, to: destination.appendingPathComponent("app-receipt.json"))
         try removeOwnedDirectory(owned)
         ownedDirectory = nil
         try require(try isAbsent(root), "The exact owned acceptance root was not removed.")
         let result = TestReceipt(owner: owner, scenario: scenario, recordID: receipt.recordID, recordOutcome: receipt.recordOutcome, renderedOutcome: renderedOutcome, manifestOutcome: receipt.returnedManifestOutcome, stoppedEarly: receipt.returnedManifestStoppedEarly, copiedFiles: files, ownedRootRemoved: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try writeNew(try encoder.encode(result), to: destination.appendingPathComponent("test-receipt.json"))
+        for (name, data) in captured.sorted(by: { $0.key < $1.key }) {
+            attach(data, name: "evidence-native-\(scenario.rawValue)--case--\(name.replacingOccurrences(of: "/", with: "--"))")
+        }
+        attach(appReceiptData, name: "evidence-native-\(scenario.rawValue)--app-receipt.json")
+        attach(try encoder.encode(result), name: "evidence-native-\(scenario.rawValue)--test-receipt.json")
     }
 
     private func inspectAndDismissError(_ app: XCUIApplication, scenario: Scenario, root: URL) throws {
-        let sheet = app.descendants(matching: .any)["error-sheet"]
-        try require(sheet.waitForExistence(timeout: 10), "The actual finalization error sheet did not appear.")
-        let message = app.descendants(matching: .any)["error-message"]
-        let recovery = app.descendants(matching: .any)["error-recovery"]
+        let sheets = app.sheets.containing(.any, identifier: "error-message")
+        try require(sheets.firstMatch.waitForExistence(timeout: 10), "The actual finalization error sheet did not appear.")
+        try require(app.sheets.count == 1 && sheets.count == 1, "The actual finalization error must be the only native sheet.")
+        let sheet = sheets.element
+        let message = sheet.descendants(matching: .any)["error-message"]
+        let recovery = sheet.descendants(matching: .any)["error-recovery"]
         try require(message.waitForExistence(timeout: 5) && recovery.waitForExistence(timeout: 5), "The native error lacks its message or recovery control.")
         let messageText = try textValue(message)
         let recoveryText = try textValue(recovery)
@@ -566,11 +566,12 @@ final class EvidenceFinalizationUITests: XCTestCase {
         case .complete, .stoppedEarly:
             throw AcceptanceFailure(description: "Unexpected error-sheet assertion for a non-error input.")
         }
-        let dismiss = app.buttons["error-dismiss"]
+        let dismiss = sheet.buttons["error-dismiss"]
         try require(dismiss.waitForExistence(timeout: 5) && dismiss.isHittable, "The native error cannot be dismissed through its stable control.")
         dismiss.click()
-        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: sheet)
+        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "count == 0"), object: app.sheets)
         try require(XCTWaiter.wait(for: [gone], timeout: 5) == .completed, "The error sheet remained after dismissal.")
+        try require(app.sheets.count == 0, "A native sheet remained after the finalization error was dismissed.")
     }
 
     private func inspectCase(_ folder: URL, scenario: Scenario, receipt: AppReceipt) throws -> [String: Data] {
@@ -616,18 +617,6 @@ final class EvidenceFinalizationUITests: XCTestCase {
         let folder = root.appendingPathComponent(name, isDirectory: true)
         let info = try metadata(folder)
         try require(info.st_mode & S_IFMT == S_IFDIR && info.st_uid == getuid() && info.st_mode & 0o777 == 0o700, "The case is not a private owned directory.")
-        return folder
-    }
-
-    private func resultFolder(for scenario: Scenario) throws -> URL {
-        guard let path = ProcessInfo.processInfo.environment["IDT_EVIDENCE_NATIVE_RESULTS"], path.hasPrefix("/") else {
-            throw AcceptanceFailure(description: "The hosted result directory is missing.")
-        }
-        let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
-        let info = try metadata(root)
-        try require(root.path == root.resolvingSymlinksInPath().path && info.st_mode & S_IFMT == S_IFDIR && info.st_uid == getuid() && info.st_mode & 0o777 == 0o700, "The hosted result directory is not a canonical private owned directory.")
-        let folder = root.appendingPathComponent(scenario.rawValue, isDirectory: true)
-        try makePrivateDirectory(folder)
         return folder
     }
 
@@ -706,13 +695,11 @@ final class EvidenceFinalizationUITests: XCTestCase {
         return true
     }
 
-    private func writeNew(_ data: Data, to url: URL) throws {
-        let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else { throw AcceptanceFailure(description: "Could not create an exclusive acceptance receipt (errno \(errno)).") }
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        try handle.write(contentsOf: data)
-        try handle.synchronize()
-        try handle.close()
+    private func attach(_ data: Data, name: String) {
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.data")
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func hash(_ data: Data) -> String {

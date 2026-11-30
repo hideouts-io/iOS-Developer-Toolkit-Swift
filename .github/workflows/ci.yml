@@ -94,9 +94,6 @@ jobs:
           TEST_RUNNER_GITHUB_ACTIONS: "true"
         run: |
           set -euo pipefail
-          idt_evidence_results="$RUNNER_TEMP/evidence-native-results"
-          mkdir -m 700 "$idt_evidence_results"
-          export TEST_RUNNER_IDT_EVIDENCE_NATIVE_RESULTS="$idt_evidence_results"
           xcodebuild -project iOSDeveloperToolkit.xcodeproj -scheme iOSDeveloperToolkit \
             -configuration Debug -destination 'platform=macOS' \
             -derivedDataPath "$RUNNER_TEMP/dd" -resultBundlePath "$RUNNER_TEMP/EvidenceUITests.xcresult" \
@@ -120,7 +117,6 @@ jobs:
             ${{ runner.temp }}/UITests.xcresult
             ${{ runner.temp }}/EvidenceUITests.xcresult
             ${{ runner.temp }}/evidence-native-summary.json
-            ${{ runner.temp }}/evidence-native-results
             ${{ runner.temp }}/layout
           if-no-files-found: ignore
 

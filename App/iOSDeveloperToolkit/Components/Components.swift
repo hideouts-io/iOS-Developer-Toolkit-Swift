@@ -323,7 +323,6 @@ struct ErrorSheet: View {
         }
         .padding(20)
         .frame(width: 520)
-        .accessibilityIdentifier("error-sheet")
     }
 }
 

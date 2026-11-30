@@ -32,14 +32,11 @@ public enum CaseWorkflow {
     }
 
     /// Creates a new case folder (owner-only permissions) with its standard subfolders.
+    /// Propagates creation errors unchanged so collisions and permission failures stay distinct.
     public static func createCaseFolder(in root: URL, target: DeviceTarget, at date: Date = Date()) throws -> URL {
         try SecureFileIO.createPrivateDirectory(at: root)
         let folder = root.appendingPathComponent(folderName(for: target, at: date))
-        do {
-            try SecureFileIO.createNewPrivateDirectory(at: folder)
-        } catch {
-            throw ToolkitError.fileSystem("A case for this device already exists for this second. Try again.", path: folder.path)
-        }
+        try SecureFileIO.createNewPrivateDirectory(at: folder)
         for name in subfolders {
             try SecureFileIO.createNewPrivateDirectory(at: folder.appendingPathComponent(name))
         }

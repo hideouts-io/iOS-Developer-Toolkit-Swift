@@ -487,7 +487,7 @@ final class EvidenceFinalizationUITests: XCTestCase {
         app.activate()
         try require(app.wait(for: .runningForeground, timeout: 10), "The acceptance App did not reach the foreground.")
         let phase = app.descendants(matching: .any)["evidence-acceptance-phase"]
-        try waitForLabel(phase, "ready")
+        try waitForTextValue(phase, "ready")
         let run = app.buttons["evidence-acceptance-run"]
         try require(run.waitForExistence(timeout: 5) && run.isHittable && run.isEnabled, "The guarded finalization action is unavailable.")
         run.click()
@@ -497,10 +497,11 @@ final class EvidenceFinalizationUITests: XCTestCase {
         }
         if scenario == .stoppedEarly {
             let toast = app.descendants(matching: .any)["status-toast-message"]
-            try require(toast.waitForExistence(timeout: 5) && toast.label.contains("stopped early"), "The actual stopped-early status is missing.")
+            try require(toast.waitForExistence(timeout: 5), "The actual stopped-early status is missing.")
+            try require(try textValue(toast).contains("stopped early"), "The actual stopped-early status is missing.")
             try require(toast.frame.width > 0 && toast.frame.height > 0 && app.windows.firstMatch.frame.contains(toast.frame), "The actual stopped-early status is outside its visible window.")
         }
-        try waitForLabel(phase, "recorded")
+        try waitForTextValue(phase, "recorded")
         let appReceiptData = try boundedData(root.appendingPathComponent("app-receipt.json"), limit: 65_536)
         let receipt = try JSONDecoder().decode(AppReceipt.self, from: appReceiptData)
         try require(receipt.owner == owner && receipt.scenario == scenario, "The App receipt belongs to another acceptance case.")
@@ -508,9 +509,9 @@ final class EvidenceFinalizationUITests: XCTestCase {
         try require(receipt.returnedManifestOutcome == scenario.manifestOutcome, "AppModel.run returned the wrong finalization result.")
         try require(!receipt.recordID.isEmpty && receipt.recordID.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }, "The receipt has an invalid journal record identifier.")
         let outcome = app.descendants(matching: .any)["session-activity-outcome-\(receipt.recordID)"]
-        try waitForLabel(outcome, scenario.journalOutcome.label)
+        try waitForTextValue(outcome, scenario.journalOutcome.label)
         try require(outcome.frame.width > 0 && outcome.frame.height > 0 && app.windows.firstMatch.frame.contains(outcome.frame) && outcome.isHittable, "The actual journal outcome is not rendered and reachable in its window.")
-        let renderedOutcome = outcome.label
+        let renderedOutcome = try textValue(outcome)
         if scenario == .complete || scenario == .stoppedEarly {
             try require(!app.descendants(matching: .any)["error-sheet"].exists, "An unexpected native error is presented.")
             try require(receipt.presentedErrorMessage == nil, "The App recorded an unexpected presented error.")
@@ -553,13 +554,15 @@ final class EvidenceFinalizationUITests: XCTestCase {
         let message = app.descendants(matching: .any)["error-message"]
         let recovery = app.descendants(matching: .any)["error-recovery"]
         try require(message.waitForExistence(timeout: 5) && recovery.waitForExistence(timeout: 5), "The native error lacks its message or recovery control.")
+        let messageText = try textValue(message)
+        let recoveryText = try textValue(recovery)
         switch scenario {
         case .partial:
-            try require(message.label.contains("0 failed, 1 unavailable and 0 cancelled"), "Partial coverage was not presented as a real coverage failure.")
+            try require(messageText.contains("0 failed, 1 unavailable and 0 cancelled"), "Partial coverage was not presented as a real coverage failure.")
         case .failed:
-            try require(message.label.contains("Required device identification did not succeed"), "Failed identification was not presented to the user.")
+            try require(messageText.contains("Required device identification did not succeed"), "Failed identification was not presented to the user.")
         case .metadataUnwritable:
-            try require(message.label.contains("snapshots/device-record.json") && recovery.label.contains(root.path), "Required write failure omitted its artifact or retained case location.")
+            try require(messageText.contains("snapshots/device-record.json") && recoveryText.contains(root.path), "Required write failure omitted its artifact or retained case location.")
         case .complete, .stoppedEarly:
             throw AcceptanceFailure(description: "Unexpected error-sheet assertion for a non-error input.")
         }
@@ -716,10 +719,15 @@ final class EvidenceFinalizationUITests: XCTestCase {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func waitForLabel(_ element: XCUIElement, _ label: String) throws {
+    private func textValue(_ element: XCUIElement) throws -> String {
+        try XCTUnwrap(element.value as? String, "The identified native text control must expose a String value.")
+    }
+
+    private func waitForTextValue(_ element: XCUIElement, _ text: String) throws {
         try require(element.waitForExistence(timeout: 10), "A required acceptance control is missing.")
-        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", label), object: element)
-        try require(XCTWaiter.wait(for: [expectation], timeout: 10) == .completed, "An acceptance control did not reach its expected state: \(label).")
+        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", text), object: element)
+        try require(XCTWaiter.wait(for: [expectation], timeout: 10) == .completed, "An acceptance control did not reach its expected state: \(text).")
+        try require(try textValue(element) == text, "The identified native text control has an unexpected String value.")
     }
 
     private func require(_ condition: Bool, _ message: String) throws {

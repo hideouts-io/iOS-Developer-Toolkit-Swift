@@ -86,7 +86,27 @@ jobs:
           xcodebuild -project iOSDeveloperToolkit.xcodeproj -scheme iOSDeveloperToolkit \
             -configuration Debug -destination 'platform=macOS' \
             -derivedDataPath "$RUNNER_TEMP/dd" -resultBundlePath "$RUNNER_TEMP/UITests.xcresult" \
+            -skip-testing:iOSDeveloperToolkitUITests/EvidenceFinalizationUITests \
             test-without-building
+      - name: Evidence finalization native acceptance
+        env:
+          TEST_RUNNER_IDT_EVIDENCE_NATIVE_ACCEPTANCE: "1"
+          TEST_RUNNER_GITHUB_ACTIONS: "true"
+        run: |
+          set -euo pipefail
+          idt_evidence_results="$RUNNER_TEMP/evidence-native-results"
+          mkdir -m 700 "$idt_evidence_results"
+          export TEST_RUNNER_IDT_EVIDENCE_NATIVE_RESULTS="$idt_evidence_results"
+          xcodebuild -project iOSDeveloperToolkit.xcodeproj -scheme iOSDeveloperToolkit \
+            -configuration Debug -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" -resultBundlePath "$RUNNER_TEMP/EvidenceUITests.xcresult" \
+            -parallel-testing-enabled NO \
+            -only-testing:iOSDeveloperToolkitUITests/EvidenceFinalizationUITests \
+            test-without-building
+          xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/EvidenceUITests.xcresult" \
+            > "$RUNNER_TEMP/evidence-native-summary.json"
+          jq -e 'type == "object" and .totalTestCount == 5 and .passedTests == 5 and .failedTests == 0 and .skippedTests == 0 and .result == "Passed"' \
+            "$RUNNER_TEMP/evidence-native-summary.json"
       - name: Render every page at the default and minimum window sizes
         run: |
           scripts/check-layout.sh \
@@ -98,6 +118,9 @@ jobs:
           name: ui-test-results
           path: |
             ${{ runner.temp }}/UITests.xcresult
+            ${{ runner.temp }}/EvidenceUITests.xcresult
+            ${{ runner.temp }}/evidence-native-summary.json
+            ${{ runner.temp }}/evidence-native-results
             ${{ runner.temp }}/layout
           if-no-files-found: ignore
 

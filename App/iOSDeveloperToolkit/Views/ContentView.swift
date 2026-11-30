@@ -400,6 +400,7 @@ struct StatusToast: View {
         HStack(spacing: 10) {
             Image(systemName: "info.circle")
             Text(message).lineLimit(2)
+                .accessibilityIdentifier("status-toast-message")
             Button(action: dismiss) { Image(systemName: "xmark") }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Dismiss")

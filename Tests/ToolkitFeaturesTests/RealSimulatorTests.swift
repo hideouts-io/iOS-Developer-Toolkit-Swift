@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import DeviceKit
@@ -8,6 +9,12 @@ import ToolkitCore
 /// booting a simulator takes time and changes local simulator state.
 @Suite("Real simulator (opt-in)", .serialized, .enabled(if: ProcessInfo.processInfo.environment["IDT_SIMULATOR_TESTS"] == "1"))
 struct RealSimulatorTests {
+    /// Requires the exact candidate executable built by the hosted simulator job.
+    @Test(.timeLimit(.minutes(10)))
+    func cliCollectionReportsPermissionDenialAndPreservesOwnedResources() async throws {
+        try await CLICollectionAcceptance.run()
+    }
+
     // A cold first boot on a CI runner can take several minutes.
     @Test(.timeLimit(.minutes(20)))
     func simulatorWorkflowEndToEnd() async throws {
@@ -149,5 +156,259 @@ struct RealSimulatorTests {
         let sign = try await runner.run(CommandRequest(executable: try AppleTool.codesign.locate(), arguments: ["--force", "--sign", "-", app.path], timeout: 60))
         try #require(sign.succeeded, "codesign failed: \(sign.standardErrorText)")
         return app
+    }
+}
+
+private enum CLICollectionAcceptance {
+    private struct DeviceList: Decodable { let devices: [String: [DeviceRecord]] }
+    private struct DeviceRecord: Decodable {
+        let udid: String
+        let name: String
+        let state: String
+        let isAvailable: Bool
+        let deviceTypeIdentifier: String
+    }
+    private struct RuntimeList: Decodable { let runtimes: [RuntimeRecord] }
+    private struct RuntimeRecord: Decodable {
+        let identifier: String
+        let isAvailable: Bool
+    }
+    private struct SimulatorIdentity {
+        let runtime: String
+        let device: DeviceRecord
+    }
+    private struct FileIdentity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let owner: uid_t
+        let mode: mode_t
+    }
+    private struct DirectoryFixture {
+        let url: URL
+        let identity: FileIdentity
+        let sentinel: URL
+        let sentinelIdentity: FileIdentity
+        let bytes: Data
+    }
+    private struct CollectionFixture {
+        let root: URL
+        let identity: FileIdentity
+        let denied: DirectoryFixture
+        let writable: DirectoryFixture
+    }
+
+    static func run() async throws {
+        try require(getuid() != 0 && geteuid() == getuid(), "CLI permission acceptance must run as an ordinary user.")
+        let path = try #require(ProcessInfo.processInfo.environment["IDT_CLI_TEST_EXECUTABLE"], "Set IDT_CLI_TEST_EXECUTABLE to the strict candidate idt executable.")
+        let executable = URL(fileURLWithPath: path).standardizedFileURL
+        try require(path.hasPrefix("/") && executable.lastPathComponent == "idt" && executable == executable.resolvingSymlinksInPath(), "The CLI candidate must be an absolute, resolved idt executable path.")
+        let executableIdentity = try fileIdentity(executable)
+        try require(executableIdentity.mode & S_IFMT == S_IFREG && executableIdentity.owner == getuid() && FileManager.default.isExecutableFile(atPath: executable.path), "The CLI candidate must be an owned regular executable.")
+        let digest = try SecureFileIO.sha256(of: executable)
+        let runner = ProcessCommandRunner()
+        let xcrun = try AppleTool.xcrun.locate()
+        let fixture = try makeFixture()
+        do {
+            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: fixture.denied.url.path)
+            let probe = fixture.denied.url.appendingPathComponent("permission-probe")
+            let status = mkdir(probe.path, 0o700)
+            let code = errno
+            try require(status == -1 && code == EACCES, "The real owned read-only root must reject mkdir with EACCES (13).")
+            try requireMissing(probe)
+            try await withOwnedSimulator(runner: runner, xcrun: xcrun) { simulator in
+                let denied = try await command(runner: runner, executable: executable, arguments: ["collect", "--udid", simulator.device.udid, "--output-root", fixture.denied.url.path, "--duration", "0"], name: "CLI denied collection")
+                try require(denied.termination == .exited(1) && denied.standardOutput.isEmpty, "Denied CLI preparation must exit normally with status 1 and no collection output.")
+                let diagnostic = denied.standardErrorText
+                let fragment = String(simulator.device.udid.filter { $0.isLetter || $0.isNumber }.suffix(12))
+                try require(diagnostic.contains("Could not create the folder.") && diagnostic.contains(fixture.denied.url.path + "/ios-case-") && diagnostic.contains(fragment), "The CLI denial must identify its attempted owned case path.")
+                try require(diagnostic.range(of: #"NSPOSIXErrorDomain Code=13(?:\D|$)"#, options: .regularExpression) != nil, "The CLI denial must retain its POSIX EACCES diagnostic.")
+                try require(!diagnostic.contains("already exists") && !diagnostic.contains("available for physical devices"), "The permission denial must remain distinct from collision and target errors.")
+                try verifySentinel(fixture.denied)
+                try require(try contents(fixture.denied.url) == ["retained.txt"] && fileIdentity(fixture.denied.url).mode & 0o777 == 0o500, "Denied preparation must retain only the original sentinel and read-only permissions.")
+                try verifyExecutable(executable, identity: executableIdentity, digest: digest)
+                let control = try await command(runner: runner, executable: executable, arguments: ["collect", "--udid", simulator.device.udid, "--output-root", fixture.writable.url.path, "--duration", "0"], name: "CLI physical-only control")
+                try require(control.termination == .exited(1) && control.standardOutput.isEmpty, "Writable CLI preparation must exit normally with status 1 before collection starts.")
+                try require(control.standardErrorText == "error: Evidence collection is available for physical devices.\n", "The writable control must reach the existing physical-only collector guard.")
+                try verifySentinel(fixture.writable)
+                try require(try fileIdentity(fixture.writable.url) == fixture.writable.identity, "The writable output root must retain its original identity and private permissions.")
+                try verifyPreparedCase(fixture.writable.url, fragment: fragment)
+                try verifyExecutable(executable, identity: executableIdentity, digest: digest)
+                print("[CLI collect acceptance] permission denial and physical-only control verified; executable SHA-256 \(digest)")
+            }
+        } catch {
+            let primary = error
+            do { try removeFixture(fixture) } catch { Issue.record(error) }
+            throw primary
+        }
+        try removeFixture(fixture)
+        print("[CLI collect acceptance] owned simulator and filesystem roots removed")
+    }
+
+    private static func command(runner: ProcessCommandRunner, executable: URL, arguments: [String], name: String) async throws -> CommandResult {
+        let request = CommandRequest(executable: executable, arguments: arguments, environment: CommandEnvironment.minimal(adding: [:]), workingDirectory: nil, standardInput: nil, timeout: 120, outputLimit: 1_048_576, displayName: name, terminationGracePeriod: 3)
+        let result = try await runner.run(request)
+        try require(!result.standardOutputTruncated && !result.standardErrorTruncated, "CLI acceptance command output must not be truncated.")
+        return result
+    }
+
+    /// Requires inventory fields directly so parse omissions cannot prove ownership or absence.
+    private static func inventory(runner: ProcessCommandRunner, xcrun: URL) async throws -> [SimulatorIdentity] {
+        let result = try await command(runner: runner, executable: xcrun, arguments: ["simctl", "list", "devices", "--json"], name: "simulator ownership inventory")
+        try require(result.succeeded, "The simulator ownership inventory must exit normally with status 0.")
+        let list = try JSONDecoder().decode(DeviceList.self, from: result.standardOutput)
+        var records: [SimulatorIdentity] = []
+        for (runtime, devices) in list.devices {
+            try require(runtime.hasPrefix("com.apple.CoreSimulator.SimRuntime."), "Simulator inventory must supply a runtime identifier.")
+            for device in devices {
+                try require(UUID(uuidString: device.udid)?.uuidString == device.udid && !device.name.isEmpty && device.deviceTypeIdentifier.hasPrefix("com.apple.CoreSimulator.SimDeviceType."), "Simulator inventory must supply valid identity fields.")
+                records.append(SimulatorIdentity(runtime: runtime, device: device))
+            }
+        }
+        try require(Set(records.map { $0.device.udid }).count == records.count, "Simulator inventory must not contain duplicate identifiers.")
+        return records
+    }
+
+    private static func withOwnedSimulator(runner: ProcessCommandRunner, xcrun: URL, body: (SimulatorIdentity) async throws -> Void) async throws {
+        let initial = try await inventory(runner: runner, xcrun: xcrun)
+        let result = try await command(runner: runner, executable: xcrun, arguments: ["simctl", "list", "runtimes", "--json"], name: "simulator runtime inventory")
+        try require(result.succeeded, "The simulator runtime inventory must exit normally with status 0.")
+        let runtimes = try JSONDecoder().decode(RuntimeList.self, from: result.standardOutput).runtimes
+        let available = Set(runtimes.filter(\.isAvailable).map(\.identifier))
+        let template = try #require(initial.first { $0.device.isAvailable && $0.device.deviceTypeIdentifier.hasPrefix("com.apple.CoreSimulator.SimDeviceType.iPhone-") && $0.runtime.hasPrefix("com.apple.CoreSimulator.SimRuntime.iOS-") && available.contains($0.runtime) }, "An available iPhone device type and iOS runtime are required for owned CLI acceptance.")
+        let name = "IDT CLI Collect " + UUID().uuidString
+        try require(!initial.contains { $0.device.name == name }, "The generated simulator owner name must be absent initially.")
+        let initialIDs = Set(initial.map { $0.device.udid })
+        var returnedID: String?
+        do {
+            let create = try await command(runner: runner, executable: xcrun, arguments: ["simctl", "create", name, template.device.deviceTypeIdentifier, template.runtime], name: "create owned CLI simulator")
+            let text = create.standardOutputText.trimmingCharacters(in: .whitespacesAndNewlines)
+            returnedID = UUID(uuidString: text)?.uuidString
+            try require(create.succeeded && returnedID == text, "Creating the owned simulator must return exactly one valid identifier and status 0.")
+            let owned = try ownedSimulator(in: await inventory(runner: runner, xcrun: xcrun), name: name, template: template, initialIDs: initialIDs, returnedID: returnedID)
+            try await body(owned)
+        } catch {
+            let primary = error
+            do { try await removeSimulator(runner: runner, xcrun: xcrun, name: name, template: template, initialIDs: initialIDs, returnedID: returnedID) } catch { Issue.record(error) }
+            throw primary
+        }
+        try await removeSimulator(runner: runner, xcrun: xcrun, name: name, template: template, initialIDs: initialIDs, returnedID: returnedID)
+    }
+
+    private static func ownedSimulator(in records: [SimulatorIdentity], name: String, template: SimulatorIdentity, initialIDs: Set<String>, returnedID: String?) throws -> SimulatorIdentity {
+        let matches = records.filter { $0.device.name == name }
+        try require(matches.count == 1, "Exactly one simulator must match the fresh owner name; uncertain ownership prevents deletion.")
+        let owned = try #require(matches.first)
+        try require(!initialIDs.contains(owned.device.udid) && owned.runtime == template.runtime && owned.device.deviceTypeIdentifier == template.device.deviceTypeIdentifier && owned.device.isAvailable && owned.device.state == "Shutdown", "The owned simulator must retain its new identifier, exact runtime/type, availability and Shutdown state.")
+        if let returnedID { try require(owned.device.udid == returnedID, "The owned simulator must match the creation response.") }
+        return owned
+    }
+
+    private static func removeSimulator(runner: ProcessCommandRunner, xcrun: URL, name: String, template: SimulatorIdentity, initialIDs: Set<String>, returnedID: String?) async throws {
+        let owned = try ownedSimulator(in: await inventory(runner: runner, xcrun: xcrun), name: name, template: template, initialIDs: initialIDs, returnedID: returnedID)
+        let deletion = try await command(runner: runner, executable: xcrun, arguments: ["simctl", "delete", owned.device.udid], name: "delete owned CLI simulator")
+        try require(deletion.succeeded, "Deleting the exact owned simulator must exit normally with status 0.")
+        let final = try await inventory(runner: runner, xcrun: xcrun)
+        try require(!final.contains { $0.device.udid == owned.device.udid || $0.device.name == name }, "A fresh inventory must prove the owned simulator identifier and name are absent after cleanup.")
+        try require(Set(final.map { $0.device.udid }) == initialIDs, "The final inventory must retain every initial simulator identifier and contain no additional simulator.")
+    }
+
+    private static func makeFixture() throws -> CollectionFixture {
+        let root = try SecureFileIO.makeTemporaryDirectory(prefix: "cli-collect-acceptance")
+        let identity = try fileIdentity(root)
+        do {
+            try require(identity.owner == getuid() && identity.mode == (S_IFDIR | 0o700), "The fixture root must start as an owned private directory.")
+            let denied = try makeDirectoryFixture(root.appendingPathComponent("denied"), bytes: Data("retained denied-root source bytes".utf8))
+            let writable = try makeDirectoryFixture(root.appendingPathComponent("writable"), bytes: Data("retained writable-root source bytes".utf8))
+            return CollectionFixture(root: root, identity: identity, denied: denied, writable: writable)
+        } catch {
+            let primary = error
+            do { try removeRoot(root, identity: identity) } catch { Issue.record(error) }
+            throw primary
+        }
+    }
+
+    private static func makeDirectoryFixture(_ url: URL, bytes: Data) throws -> DirectoryFixture {
+        try SecureFileIO.createNewPrivateDirectory(at: url)
+        let sentinel = url.appendingPathComponent("retained.txt")
+        try SecureFileIO.writeNewFile(bytes, to: sentinel, mode: 0o600)
+        let identity = try fileIdentity(url)
+        try require(identity.owner == getuid() && identity.mode == (S_IFDIR | 0o700), "Each output root must start as an owned private directory.")
+        return DirectoryFixture(url: url, identity: identity, sentinel: sentinel, sentinelIdentity: try fileIdentity(sentinel), bytes: bytes)
+    }
+
+    private static func verifySentinel(_ fixture: DirectoryFixture) throws {
+        try require(try sameObject(fileIdentity(fixture.url), fixture.identity), "The owned output-root identity must remain unchanged.")
+        let identity = try fileIdentity(fixture.sentinel)
+        let bytes = try Data(contentsOf: fixture.sentinel)
+        let digest = try SecureFileIO.sha256(of: fixture.sentinel)
+        try require(identity == fixture.sentinelIdentity && identity.owner == getuid() && identity.mode == (S_IFREG | 0o600) && bytes == fixture.bytes && digest == SecureFileIO.sha256(of: fixture.bytes), "Original sentinel identity, permissions, bytes and SHA-256 must remain unchanged.")
+    }
+
+    private static func verifyPreparedCase(_ root: URL, fragment: String) throws {
+        let entries = try contents(root)
+        let cases = entries.filter { $0 != "retained.txt" }
+        try require(entries.count == 2 && cases.count == 1, "The writable control must add exactly one case beside the retained sentinel.")
+        let name = try #require(cases.first)
+        try require(name.hasPrefix("ios-case-") && name.hasSuffix("-" + fragment), "The prepared case name must bind to the explicit owned simulator.")
+        let folder = root.appendingPathComponent(name)
+        let identity = try fileIdentity(folder)
+        try require(identity.owner == getuid() && identity.mode == (S_IFDIR | 0o700), "The prepared case must be an owned private directory.")
+        try require(try contents(folder) == CaseWorkflow.subfolders.sorted(), "The prepared case must contain only the three standard subfolders and no finalization artifacts.")
+        for name in CaseWorkflow.subfolders {
+            let child = folder.appendingPathComponent(name)
+            let identity = try fileIdentity(child)
+            let entries = try contents(child)
+            try require(identity.owner == getuid() && identity.mode == (S_IFDIR | 0o700) && entries.isEmpty, "Every prepared case subfolder must be owned, private and empty.")
+        }
+    }
+
+    private static func verifyExecutable(_ executable: URL, identity: FileIdentity, digest: String) throws {
+        let currentIdentity = try fileIdentity(executable)
+        let currentDigest = try SecureFileIO.sha256(of: executable)
+        try require(currentIdentity == identity && currentDigest == digest, "Both CLI invocations must use the same unchanged candidate executable.")
+    }
+
+    private static func removeFixture(_ fixture: CollectionFixture) throws {
+        let denied = try fileIdentity(fixture.denied.url)
+        let writable = try fileIdentity(fixture.writable.url)
+        try require(sameObject(denied, fixture.denied.identity) && sameObject(writable, fixture.writable.identity), "Owned child identities must match before restoring permissions for cleanup.")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.denied.url.path)
+        try removeRoot(fixture.root, identity: fixture.identity)
+    }
+
+    private static func removeRoot(_ root: URL, identity: FileIdentity) throws {
+        let current = try fileIdentity(root)
+        try require(current == identity && identity.owner == getuid() && identity.mode == (S_IFDIR | 0o700), "Only the exact owned private root may be removed.")
+        try FileManager.default.removeItem(at: root)
+        try requireMissing(root)
+    }
+
+    private static func fileIdentity(_ url: URL) throws -> FileIdentity {
+        var value = stat()
+        if lstat(url.path, &value) != 0 {
+            let code = errno
+            throw ToolkitError.fileSystem("Could not inspect the owned CLI fixture.", path: url.path, underlying: NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: nil))
+        }
+        return FileIdentity(device: value.st_dev, inode: value.st_ino, owner: value.st_uid, mode: value.st_mode)
+    }
+
+    private static func sameObject(_ lhs: FileIdentity, _ rhs: FileIdentity) -> Bool {
+        lhs.device == rhs.device && lhs.inode == rhs.inode && lhs.owner == rhs.owner && (lhs.mode & S_IFMT) == (rhs.mode & S_IFMT)
+    }
+
+    private static func contents(_ url: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: url.path).sorted()
+    }
+
+    private static func requireMissing(_ url: URL) throws {
+        var value = stat()
+        let status = lstat(url.path, &value)
+        let code = errno
+        try require(status == -1 && code == ENOENT, "Owned fixture cleanup must be verified as ENOENT.")
+    }
+
+    /// Keeps generated identifiers and raw command output out of assertion diagnostics.
+    private static func require(_ condition: Bool, _ message: String) throws {
+        try #require(condition, "\(message)")
     }
 }

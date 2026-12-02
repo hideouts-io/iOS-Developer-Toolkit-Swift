@@ -76,7 +76,13 @@ Also, when relevant:
 
   It fails if any page is squeezed, overflows the window, or does not render; the PNGs are in
   `/tmp/layout` for review.
-- **Simulator code:** `IDT_SIMULATOR_TESTS=1 swift test --filter RealSimulator`.
+- **Simulator code:** build the CLI and supply its executable to the real entry-point checks:
+
+  ```bash
+  swift build --product idt -Xswiftc -warnings-as-errors
+  IDT_SIMULATOR_TESTS=1 IDT_CLI_TEST_EXECUTABLE="$(swift build --show-bin-path)/idt" \
+    swift test --filter RealSimulator -Xswiftc -warnings-as-errors
+  ```
 - **Device protocol code:** add a test against the fake device in `Tests/DeviceTestSupport`, and
   if you can, run the relevant part of [docs/PHYSICAL_DEVICE_TEST_PROTOCOL.md](docs/PHYSICAL_DEVICE_TEST_PROTOCOL.md).
   State the device family, iOS version, and connection you tested — no identifiers.

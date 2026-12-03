@@ -6,6 +6,101 @@ import SwiftUI
 import ToolkitCore
 import ToolkitFeatures
 
+#if DEBUG
+enum EvidenceAcceptancePhase: String {
+    case unavailable, ready, running, recorded, failed
+}
+
+private struct EvidenceNativeRequest: Sendable {
+    let owner: UUID
+    let root: URL
+    let scenario: EvidenceFinalizationAcceptance.Scenario
+
+    init(arguments: [String], environment: [String: String]) throws {
+        for name in ["-ui-testing", "-demo-mode", "-evidence-native-acceptance"] {
+            let indices = arguments.indices.filter { arguments[$0] == name }
+            guard indices.count == 1, let index = indices.first,
+                  arguments.indices.contains(index + 1), arguments[index + 1] == "YES" else {
+                throw ToolkitError.invalidInput("Evidence acceptance requires exactly one explicit \(name) YES argument.")
+            }
+        }
+        guard environment["GITHUB_ACTIONS"] == "true", environment["IDT_EVIDENCE_NATIVE_ACCEPTANCE"] == "1" else {
+            throw ToolkitError.invalidInput("Evidence acceptance is available only to the opted-in hosted Debug UI test.")
+        }
+        guard let ownerText = environment["IDT_EVIDENCE_OWNER"], let owner = UUID(uuidString: ownerText),
+              ownerText == owner.uuidString.lowercased(),
+              let rootPath = environment["IDT_EVIDENCE_ROOT"], rootPath.hasPrefix("/"),
+              !rootPath.contains("\0"), !rootPath.contains("\n"), !rootPath.contains("\r"),
+              let scenarioText = environment["IDT_EVIDENCE_SCENARIO"],
+              let scenario = EvidenceFinalizationAcceptance.Scenario(rawValue: scenarioText) else {
+            throw ToolkitError.invalidInput("Evidence acceptance requires a canonical owner UUID, absolute owned root, and declared scenario.")
+        }
+        let root = URL(fileURLWithPath: rootPath, isDirectory: true)
+        guard root.path == root.standardizedFileURL.path,
+              root.lastPathComponent == "idt-evidence-native-" + ownerText else {
+            throw ToolkitError.invalidInput("The evidence acceptance root must be the fresh directory named for its owner UUID.")
+        }
+        self.owner = owner
+        self.root = root
+        self.scenario = scenario
+    }
+}
+
+private struct EvidenceNativeReceipt: Encodable {
+    let owner: String
+    let scenario: String
+    let caseRelativePath: String
+    let recordID: String
+    let recordOutcome: String
+    let returnedManifestOutcome: String?
+    let returnedManifestStoppedEarly: Bool?
+    let presentedErrorMessage: String?
+    let statusMessage: String?
+}
+
+private func waitForEvidenceAcceptanceRecord(
+    stream: AsyncStream<[OperationRecord]>, title: String, outputPath: String
+) async throws -> OperationRecord {
+    try await withThrowingTaskGroup(of: OperationRecord.self) { group in
+        group.addTask {
+            for await records in stream {
+                try Task.checkCancellation()
+                if let record = records.first(where: { $0.title == title && $0.outputPaths == [outputPath] }) {
+                    return record
+                }
+            }
+            throw ToolkitError(.cancelled, message: "Evidence acceptance stopped before its journal record arrived.")
+        }
+        group.addTask {
+            try await Task.sleep(for: .seconds(10))
+            throw ToolkitError(.timedOut, message: "The evidence acceptance operation did not publish its journal record within 10 seconds.")
+        }
+        defer { group.cancelAll() }
+        guard let record = try await group.next() else {
+            throw ToolkitError(.internalInconsistency, message: "The evidence acceptance journal observer returned no result.")
+        }
+        return record
+    }
+}
+#endif
+
+/// A finalized case can still have failed identification or incomplete coverage.
+private func evidenceJournalCompletion(_ manifest: CollectionManifest) -> (outcome: OperationOutcome, error: String?) {
+    if manifest.outcome == .failed {
+        return (.failed, "Required device identification did not succeed. Review the finalized manifest before using the retained files.")
+    }
+    if manifest.stoppedEarly {
+        return (.cancelled, "Collection was stopped early. The retained case was finalized with incomplete coverage.")
+    }
+    if manifest.outcome == .partial {
+        let failed = manifest.steps.filter { $0.status == .failed }.count
+        let unavailable = manifest.steps.filter { $0.status == .unavailable }.count
+        let cancelled = manifest.steps.filter { $0.status == .cancelled }.count
+        return (.failed, "The case was finalized with coverage gaps: \(failed) failed, \(unavailable) unavailable and \(cancelled) cancelled steps. Review its manifest before relying on the evidence.")
+    }
+    return (.succeeded, nil)
+}
+
 /// An error ready for an alert: plain message first, technical details on request.
 struct PresentedError: Identifiable, Equatable {
     let id = UUID()
@@ -121,6 +216,15 @@ final class AppModel {
     private var discoveryTask: Task<Void, Never>?
     private var journalTask: Task<Void, Never>?
 
+#if DEBUG
+    private var evidenceNativeRequested = false
+    private var evidenceNativeRequest: EvidenceNativeRequest?
+    private var evidenceNativeFixture: EvidenceFinalizationAcceptance.Fixture?
+    private var evidenceNativeStartupError: PresentedError?
+    var evidenceAcceptancePhase: EvidenceAcceptancePhase = .unavailable
+    var evidenceAcceptanceAvailable: Bool { evidenceNativeRequested }
+#endif
+
     init(arguments: [String] = ProcessInfo.processInfo.arguments) {
         // Launch flags are `-flag YES|NO` pairs (AppKit parses arguments as key/value pairs).
         func flag(_ name: String) -> Bool? {
@@ -150,11 +254,33 @@ final class AppModel {
         if let destination = arguments.firstIndex(of: "-workspace").flatMap({ arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }).flatMap(Workspace.init(rawValue:)) {
             workspace = destination
         }
+#if DEBUG
+        if arguments.contains("-evidence-native-acceptance") {
+            evidenceNativeRequested = true
+            do {
+                let request = try EvidenceNativeRequest(arguments: arguments, environment: ProcessInfo.processInfo.environment)
+                evidenceNativeFixture = try EvidenceFinalizationAcceptance.prepare(in: request.root, owner: request.owner, scenario: request.scenario)
+                evidenceNativeRequest = request
+                evidenceAcceptancePhase = .ready
+                workspace = .activity
+            } catch {
+                evidenceNativeStartupError = PresentedError(error)
+                evidenceAcceptancePhase = .failed
+            }
+        }
+#endif
     }
 
     // MARK: Lifecycle
 
     func start() {
+#if DEBUG
+        if evidenceNativeRequested {
+            startJournalObservation()
+            if let error = evidenceNativeStartupError { presentedError = error }
+            return
+        }
+#endif
         guard discoveryTask == nil else { return }
         logger.info("Application started")
         let discovery = self.discovery
@@ -164,12 +290,7 @@ final class AppModel {
                 self?.apply(snapshot)
             }
         }
-        let journal = self.journal
-        journalTask = Task { [weak self] in
-            for await records in await journal.updates() {
-                self?.journalRecords = records
-            }
-        }
+        startJournalObservation()
         Task { [weak self] in
             guard let self else { return }
             self.developerTools = await DeveloperToolsStatus.probe(runner: self.runner)
@@ -179,12 +300,68 @@ final class AppModel {
     func stop() {
         discoveryTask?.cancel()
         journalTask?.cancel()
+#if DEBUG
+        if evidenceNativeRequested { return }
+#endif
         let discovery = self.discovery
         Task { await discovery.stop() }
         logs.stopAll()
         location.stopPlayback()
         security.cancel()
     }
+
+    private func startJournalObservation() {
+        guard journalTask == nil else { return }
+        let journal = self.journal
+        journalTask = Task { [weak self] in
+            for await records in await journal.updates() {
+                self?.journalRecords = records
+            }
+        }
+    }
+
+#if DEBUG
+    /// Exercises the real operation and journal consumers without starting discovery.
+    func runEvidenceFinalizationAcceptance() async {
+        guard evidenceAcceptancePhase == .ready,
+              let request = evidenceNativeRequest, let fixture = evidenceNativeFixture else {
+            evidenceAcceptancePhase = .failed
+            present(ToolkitError.invalidInput("Evidence acceptance requires one fresh, validated hosted test fixture."))
+            return
+        }
+        evidenceAcceptancePhase = .running
+        do {
+            let title = "Evidence acceptance \(request.owner.uuidString.lowercased())"
+            let stream = await journal.updates()
+            let result = await run(title, workspace: .evidence, target: nil,
+                                   transport: "Local evidence finalization acceptance",
+                                   argv: [], outputPaths: [fixture.caseFolder.path], presentErrors: true,
+                                   onStart: nil) { _ in
+                try EvidenceFinalizationAcceptance.finalize(fixture)
+            }
+            let operationError = presentedError?.message
+            let operationStatus = statusMessage
+            let record = try await waitForEvidenceAcceptanceRecord(stream: stream, title: title, outputPath: fixture.caseFolder.path)
+            let prefix = request.root.path + "/"
+            guard fixture.caseFolder.path.hasPrefix(prefix) else {
+                throw ToolkitError.fileSystem("The acceptance case escaped its owned root.", path: fixture.caseFolder.path)
+            }
+            let receipt = EvidenceNativeReceipt(
+                owner: request.owner.uuidString.lowercased(), scenario: request.scenario.rawValue,
+                caseRelativePath: String(fixture.caseFolder.path.dropFirst(prefix.count)),
+                recordID: record.id, recordOutcome: record.outcome.rawValue,
+                returnedManifestOutcome: result?.outcome.rawValue,
+                returnedManifestStoppedEarly: result?.stoppedEarly,
+                presentedErrorMessage: operationError, statusMessage: operationStatus
+            )
+            try EvidenceFinalizationAcceptance.writeReceipt(try JSONOutput.encode(receipt), for: fixture)
+            evidenceAcceptancePhase = .recorded
+        } catch {
+            evidenceAcceptancePhase = .failed
+            present(error)
+        }
+    }
+#endif
 
     private func apply(_ snapshot: DiscoverySnapshot) {
         let previous = Set(self.snapshot.devices.map(\.id))
@@ -262,7 +439,12 @@ final class AppModel {
         let finished = Date()
         switch result {
         case .success(let value):
-            record(title: title, workspace: workspace, target: target, transport: transport, argv: argv, started: started, finished: finished, outcome: .succeeded, error: nil, outputPaths: outputPaths)
+            let completion: (outcome: OperationOutcome, error: String?) = (value as? CollectionManifest).map(evidenceJournalCompletion) ?? (.succeeded, nil)
+            record(title: title, workspace: workspace, target: target, transport: transport, argv: argv, started: started, finished: finished, outcome: completion.outcome, error: completion.error, outputPaths: outputPaths)
+            if let failure = completion.error {
+                if completion.outcome == .cancelled { statusMessage = failure }
+                else if presentErrors { present(ToolkitError(.commandFailed, message: failure, recovery: "Review the retained case and its manifest for details.")) }
+            }
             return value
         case .failure(let error):
             let outcome = OperationOutcome.from(error)

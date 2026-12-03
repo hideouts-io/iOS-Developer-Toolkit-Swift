@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import XCTest
 
 /// GUI smoke tests. The app runs with `-ui-testing` (no real device discovery) and
@@ -343,5 +345,379 @@ final class SmokeUITests: XCTestCase {
         app.descendants(matching: .any)["sidebar-location"].click()
         XCTAssertTrue(app.buttons["set-location"].waitForExistence(timeout: 5))
         attachScreenshot("minimum-size-location")
+    }
+}
+
+/// Hosted acceptance for the real finalizer, App operation journal, and native errors.
+@MainActor
+final class EvidenceFinalizationUITests: XCTestCase {
+    private enum Scenario: String, Codable {
+        case complete, partial, failed, stoppedEarly, metadataUnwritable
+
+        var journalOutcome: JournalOutcome {
+            switch self {
+            case .complete: return .succeeded
+            case .stoppedEarly: return .cancelled
+            case .partial, .failed, .metadataUnwritable: return .failed
+            }
+        }
+
+        var manifestOutcome: ManifestOutcome? {
+            switch self {
+            case .complete: return .complete
+            case .partial, .stoppedEarly: return .partial
+            case .failed: return .failed
+            case .metadataUnwritable: return nil
+            }
+        }
+    }
+
+    private enum JournalOutcome: String, Codable {
+        case succeeded, failed, cancelled
+
+        var label: String {
+            switch self {
+            case .succeeded: return "Succeeded"
+            case .failed: return "Failed"
+            case .cancelled: return "Cancelled"
+            }
+        }
+    }
+
+    private enum ManifestOutcome: String, Codable {
+        case complete, partial, failed
+    }
+
+    private struct AppReceipt: Decodable {
+        let owner: String
+        let scenario: Scenario
+        let caseRelativePath: String
+        let recordID: String
+        let recordOutcome: JournalOutcome
+        let returnedManifestOutcome: ManifestOutcome?
+        let returnedManifestStoppedEarly: Bool?
+        let presentedErrorMessage: String?
+        let statusMessage: String?
+    }
+
+    private struct CaseManifest: Decodable {
+        let outcome: ManifestOutcome
+        let stoppedEarly: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case outcome
+            case stoppedEarly = "stopped_early"
+        }
+    }
+
+    private struct OwnedDirectory {
+        let url: URL
+        let device: dev_t
+        let inode: ino_t
+        let owner: String
+    }
+
+    private struct FileReceipt: Encodable {
+        let path: String
+        let bytes: Int
+        let sha256: String
+    }
+
+    private struct TestReceipt: Encodable {
+        let owner: String
+        let scenario: Scenario
+        let recordID: String
+        let recordOutcome: JournalOutcome
+        let renderedOutcome: String
+        let manifestOutcome: ManifestOutcome?
+        let stoppedEarly: Bool?
+        let copiedFiles: [FileReceipt]
+        let ownedRootRemoved: Bool
+    }
+
+    private struct AcceptanceFailure: Error, LocalizedError, CustomStringConvertible {
+        let description: String
+        var errorDescription: String? { description }
+    }
+
+    private var application: XCUIApplication?
+    private var ownedDirectory: OwnedDirectory?
+    private let rawBytes = Data("owned native acceptance bytes; no acquisition\n".utf8)
+
+    override func setUp() async throws {
+        continueAfterFailure = false
+        guard ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true",
+              ProcessInfo.processInfo.environment["IDT_EVIDENCE_NATIVE_ACCEPTANCE"] == "1" else {
+            throw XCTSkip("Evidence finalization native acceptance runs only in its hosted opt-in step.")
+        }
+    }
+
+    override func tearDown() async throws {
+        if let application, application.state != .notRunning { application.terminate() }
+        application = nil
+        if let ownedDirectory { try removeOwnedDirectory(ownedDirectory) }
+        ownedDirectory = nil
+    }
+
+    func testCompleteFinalizationRecordsSucceeded() throws { try exercise(.complete) }
+    func testPartialFinalizationRecordsFailed() throws { try exercise(.partial) }
+    func testFailedIdentificationRecordsFailed() throws { try exercise(.failed) }
+    func testStoppedFinalizationRecordsCancelled() throws { try exercise(.stoppedEarly) }
+    func testMetadataWriteFailureShowsErrorAndRecordsFailed() throws { try exercise(.metadataUnwritable) }
+
+    private func exercise(_ scenario: Scenario) throws {
+        let owner = UUID().uuidString.lowercased()
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("idt-evidence-native-\(owner)", isDirectory: true)
+        try makePrivateDirectory(root)
+        let identity = try metadata(root)
+        let owned = OwnedDirectory(url: root, device: identity.st_dev, inode: identity.st_ino, owner: owner)
+        ownedDirectory = owned
+
+        let app = XCUIApplication()
+        application = app
+        app.launchArguments = ["-ui-testing", "YES", "-demo-mode", "YES", "-evidence-native-acceptance", "YES", "-workspace", "activity", "-ApplePersistenceIgnoreState", "YES"]
+        app.launchEnvironment["IDT_RESTORE_HELPERS"] = ""
+        app.launchEnvironment["GITHUB_ACTIONS"] = "true"
+        app.launchEnvironment["IDT_EVIDENCE_NATIVE_ACCEPTANCE"] = "1"
+        app.launchEnvironment["IDT_EVIDENCE_OWNER"] = owner
+        app.launchEnvironment["IDT_EVIDENCE_ROOT"] = root.path
+        app.launchEnvironment["IDT_EVIDENCE_SCENARIO"] = scenario.rawValue
+        app.launch()
+        app.activate()
+        try require(app.wait(for: .runningForeground, timeout: 10), "The acceptance App did not reach the foreground.")
+        let phase = app.descendants(matching: .any)["evidence-acceptance-phase"]
+        try waitForTextValue(phase, "ready")
+        let run = app.buttons["evidence-acceptance-run"]
+        try require(run.waitForExistence(timeout: 5) && run.isHittable && run.isEnabled, "The guarded finalization action is unavailable.")
+        run.click()
+
+        if scenario == .partial || scenario == .failed || scenario == .metadataUnwritable {
+            try inspectAndDismissError(app, scenario: scenario, root: root)
+        }
+        if scenario == .stoppedEarly {
+            let toast = app.descendants(matching: .any)["status-toast-message"]
+            try require(toast.waitForExistence(timeout: 5), "The actual stopped-early status is missing.")
+            try require(try textValue(toast).contains("stopped early"), "The actual stopped-early status is missing.")
+            try require(toast.frame.width > 0 && toast.frame.height > 0 && app.windows.firstMatch.frame.contains(toast.frame), "The actual stopped-early status is outside its visible window.")
+        }
+        try waitForTextValue(phase, "recorded")
+        let appReceiptData = try boundedData(root.appendingPathComponent("app-receipt.json"), limit: 65_536)
+        let receipt = try JSONDecoder().decode(AppReceipt.self, from: appReceiptData)
+        try require(receipt.owner == owner && receipt.scenario == scenario, "The App receipt belongs to another acceptance case.")
+        try require(receipt.recordOutcome == scenario.journalOutcome, "The actual journal outcome does not match the finalized result.")
+        try require(receipt.returnedManifestOutcome == scenario.manifestOutcome, "AppModel.run returned the wrong finalization result.")
+        try require(!receipt.recordID.isEmpty && receipt.recordID.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }, "The receipt has an invalid journal record identifier.")
+        let outcome = app.descendants(matching: .any)["session-activity-outcome-\(receipt.recordID)"]
+        try waitForTextValue(outcome, scenario.journalOutcome.label)
+        try require(outcome.frame.width > 0 && outcome.frame.height > 0 && app.windows.firstMatch.frame.contains(outcome.frame) && outcome.isHittable, "The actual journal outcome is not rendered and reachable in its window.")
+        let renderedOutcome = try textValue(outcome)
+        if scenario == .complete || scenario == .stoppedEarly {
+            try require(app.sheets.count == 0, "An unexpected native sheet is presented.")
+            try require(receipt.presentedErrorMessage == nil, "The App recorded an unexpected presented error.")
+        } else {
+            try require(receipt.presentedErrorMessage?.isEmpty == false, "The real operation did not record its presented error.")
+        }
+        if scenario == .stoppedEarly {
+            try require(receipt.statusMessage?.contains("stopped early") == true && receipt.returnedManifestStoppedEarly == true, "Stopped-early state was lost after journaling.")
+        }
+        let screenshot = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
+        screenshot.name = "evidence-finalization-\(scenario.rawValue)"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        app.terminate()
+
+        try validateOwnedDirectory(owned)
+        let caseFolder = try caseFolder(for: receipt, under: root)
+        let captured = try inspectCase(caseFolder, scenario: scenario, receipt: receipt)
+        let files: [FileReceipt] = captured.sorted(by: { $0.key < $1.key }).map { name, data in
+            FileReceipt(path: name, bytes: data.count, sha256: hash(data))
+        }
+        try removeOwnedDirectory(owned)
+        ownedDirectory = nil
+        try require(try isAbsent(root), "The exact owned acceptance root was not removed.")
+        let result = TestReceipt(owner: owner, scenario: scenario, recordID: receipt.recordID, recordOutcome: receipt.recordOutcome, renderedOutcome: renderedOutcome, manifestOutcome: receipt.returnedManifestOutcome, stoppedEarly: receipt.returnedManifestStoppedEarly, copiedFiles: files, ownedRootRemoved: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        for (name, data) in captured.sorted(by: { $0.key < $1.key }) {
+            attach(data, name: "evidence-native-\(scenario.rawValue)--case--\(name.replacingOccurrences(of: "/", with: "--"))")
+        }
+        attach(appReceiptData, name: "evidence-native-\(scenario.rawValue)--app-receipt.json")
+        attach(try encoder.encode(result), name: "evidence-native-\(scenario.rawValue)--test-receipt.json")
+    }
+
+    private func inspectAndDismissError(_ app: XCUIApplication, scenario: Scenario, root: URL) throws {
+        let sheets = app.sheets.containing(.any, identifier: "error-message")
+        try require(sheets.firstMatch.waitForExistence(timeout: 10), "The actual finalization error sheet did not appear.")
+        try require(app.sheets.count == 1 && sheets.count == 1, "The actual finalization error must be the only native sheet.")
+        let sheet = sheets.element
+        let message = sheet.descendants(matching: .any)["error-message"]
+        let recovery = sheet.descendants(matching: .any)["error-recovery"]
+        try require(message.waitForExistence(timeout: 5) && recovery.waitForExistence(timeout: 5), "The native error lacks its message or recovery control.")
+        let messageText = try textValue(message)
+        let recoveryText = try textValue(recovery)
+        switch scenario {
+        case .partial:
+            try require(messageText.contains("0 failed, 1 unavailable and 0 cancelled"), "Partial coverage was not presented as a real coverage failure.")
+        case .failed:
+            try require(messageText.contains("Required device identification did not succeed"), "Failed identification was not presented to the user.")
+        case .metadataUnwritable:
+            try require(messageText.contains("snapshots/device-record.json") && recoveryText.contains(root.path), "Required write failure omitted its artifact or retained case location.")
+        case .complete, .stoppedEarly:
+            throw AcceptanceFailure(description: "Unexpected error-sheet assertion for a non-error input.")
+        }
+        let dismiss = sheet.buttons["error-dismiss"]
+        try require(dismiss.waitForExistence(timeout: 5) && dismiss.isHittable, "The native error cannot be dismissed through its stable control.")
+        dismiss.click()
+        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "count == 0"), object: app.sheets)
+        try require(XCTWaiter.wait(for: [gone], timeout: 5) == .completed, "The error sheet remained after dismissal.")
+        try require(app.sheets.count == 0, "A native sheet remained after the finalization error was dismissed.")
+    }
+
+    private func inspectCase(_ folder: URL, scenario: Scenario, receipt: AppReceipt) throws -> [String: Data] {
+        let raw = try boundedData(folder.appendingPathComponent("snapshots/raw.txt"), limit: 1_024)
+        try require(raw == rawBytes, "Finalization changed the original acquired-byte fixture.")
+        if scenario == .metadataUnwritable {
+            try require(try isAbsent(folder.appendingPathComponent("manifest.json")), "Required metadata failure published a completion manifest.")
+            try require(try isAbsent(folder.appendingPathComponent("SHA256SUMS")), "Required metadata failure published checksums.")
+            try require(try isAbsent(folder.appendingPathComponent("snapshots/device-record.json")), "The denied metadata write produced a device record.")
+            try require(try metadata(folder.appendingPathComponent("snapshots")).st_mode & 0o777 == 0o500, "The real permission-denial condition was not retained.")
+            try require(try regularFiles(under: folder) == ["snapshots/raw.txt"], "The incomplete case contains unexpected files.")
+            return ["snapshots/raw.txt": raw]
+        }
+        let manifestData = try boundedData(folder.appendingPathComponent("manifest.json"), limit: 65_536)
+        let manifest = try JSONDecoder().decode(CaseManifest.self, from: manifestData)
+        try require(manifest.outcome == scenario.manifestOutcome && manifest.stoppedEarly == (scenario == .stoppedEarly), "The reopened manifest disagrees with its actual consumer result.")
+        try require(manifest.stoppedEarly == receipt.returnedManifestStoppedEarly, "The stopped-early flag changed during finalization.")
+        let checksumData = try boundedData(folder.appendingPathComponent("SHA256SUMS"), limit: 16_384)
+        guard let checksums = String(data: checksumData, encoding: .utf8) else { throw AcceptanceFailure(description: "The checksum list is not UTF-8.") }
+        try require(checksums.hasSuffix("\n"), "The checksum list is incomplete.")
+        let expected: Set<String> = ["manifest.json", "snapshots/raw.txt", "snapshots/device-record.json"]
+        var files: [String: Data] = ["SHA256SUMS": checksumData]
+        var listed: Set<String> = []
+        for line in checksums.split(separator: "\n", omittingEmptySubsequences: false).dropLast() {
+            let fields = line.components(separatedBy: "  ")
+            try require(fields.count == 2, "A checksum row has an invalid shape.")
+            let digest = fields[0]
+            let name = fields[1]
+            try require(digest.count == 64 && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }, "A checksum is not lowercase SHA-256.")
+            try require(expected.contains(name) && listed.insert(name).inserted, "The checksum list has an unsafe, duplicate or unexpected path.")
+            let data = try boundedData(folder.appendingPathComponent(name), limit: 65_536)
+            try require(hash(data) == digest, "A finalized file does not match its independently calculated hash.")
+            files[name] = data
+        }
+        try require(listed == expected, "The checksum list omits a required file.")
+        try require(try regularFiles(under: folder) == expected.union(["SHA256SUMS"]), "The finalized case contains an unlisted file.")
+        return files
+    }
+
+    private func caseFolder(for receipt: AppReceipt, under root: URL) throws -> URL {
+        let name = receipt.caseRelativePath
+        try require(name.hasPrefix("ios-case-") && !name.contains("/") && !name.contains("\\") && !name.contains("\0") && name != "." && name != "..", "The App receipt contains an unsafe case location.")
+        let folder = root.appendingPathComponent(name, isDirectory: true)
+        let info = try metadata(folder)
+        try require(info.st_mode & S_IFMT == S_IFDIR && info.st_uid == getuid() && info.st_mode & 0o777 == 0o700, "The case is not a private owned directory.")
+        return folder
+    }
+
+    private func validateOwnedDirectory(_ directory: OwnedDirectory) throws {
+        let info = try metadata(directory.url)
+        try require(directory.url.lastPathComponent == "idt-evidence-native-\(directory.owner)" && info.st_dev == directory.device && info.st_ino == directory.inode && info.st_uid == getuid() && info.st_mode & S_IFMT == S_IFDIR && info.st_mode & 0o777 == 0o700, "The owned acceptance root changed identity or permissions.")
+    }
+
+    private func removeOwnedDirectory(_ directory: OwnedDirectory) throws {
+        try validateOwnedDirectory(directory)
+        var pending = [directory.url]
+        var count = 0
+        while let folder = pending.popLast() {
+            for child in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [], options: []) {
+                count += 1
+                try require(count <= 32, "The owned fixture contains unexpected cleanup work.")
+                let info = try metadata(child)
+                try require(info.st_dev == directory.device && info.st_uid == getuid(), "A fixture entry changed owner or filesystem.")
+                if info.st_mode & S_IFMT == S_IFDIR {
+                    if info.st_mode & 0o777 == 0o500 && child.lastPathComponent == "snapshots" {
+                        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: child.path)
+                    } else {
+                        try require(info.st_mode & 0o777 == 0o700, "A fixture directory has unexpected permissions.")
+                    }
+                    pending.append(child)
+                } else {
+                    try require(info.st_mode & S_IFMT == S_IFREG && info.st_nlink == 1 && info.st_mode & 0o777 == 0o600, "Cleanup refused a link or unexpected fixture entry.")
+                }
+            }
+        }
+        try validateOwnedDirectory(directory)
+        try FileManager.default.removeItem(at: directory.url)
+        try require(try isAbsent(directory.url), "The exact fixture root remains after cleanup.")
+    }
+
+    private func regularFiles(under root: URL) throws -> Set<String> {
+        var pending = [root]
+        var files: Set<String> = []
+        while let folder = pending.popLast() {
+            for child in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [], options: []) {
+                let info = try metadata(child)
+                try require(info.st_uid == getuid(), "A finalized entry has an unexpected owner.")
+                if info.st_mode & S_IFMT == S_IFDIR { pending.append(child) }
+                else {
+                    try require(info.st_mode & S_IFMT == S_IFREG && info.st_nlink == 1, "A finalized entry is a link or special file.")
+                    files.insert(String(child.path.dropFirst(root.path.count + 1)))
+                }
+                try require(files.count + pending.count <= 16, "The tiny acceptance fixture contains unexpected entries.")
+            }
+        }
+        return files
+    }
+
+    private func boundedData(_ url: URL, limit: Int) throws -> Data {
+        let info = try metadata(url)
+        try require(info.st_mode & S_IFMT == S_IFREG && info.st_uid == getuid() && info.st_nlink == 1 && info.st_mode & 0o777 == 0o600 && info.st_size > 0 && info.st_size <= limit, "A fixture file is invalid, linked, or outside its size bound.")
+        let data = try Data(contentsOf: url)
+        try require(data.count == info.st_size, "A fixture file changed while being read.")
+        return data
+    }
+
+    private func makePrivateDirectory(_ url: URL) throws {
+        guard mkdir(url.path, 0o700) == 0 else { throw AcceptanceFailure(description: "Could not create a fresh private fixture directory (errno \(errno)).") }
+    }
+
+    private func metadata(_ url: URL) throws -> stat {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw AcceptanceFailure(description: "Could not inspect an owned fixture entry (errno \(errno)).") }
+        return info
+    }
+
+    private func isAbsent(_ url: URL) throws -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return false }
+        guard errno == ENOENT else { throw AcceptanceFailure(description: "Could not verify fixture absence (errno \(errno)).") }
+        return true
+    }
+
+    private func attach(_ data: Data, name: String) {
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.data")
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private func hash(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func textValue(_ element: XCUIElement) throws -> String {
+        try XCTUnwrap(element.value as? String, "The identified native text control must expose a String value.")
+    }
+
+    private func waitForTextValue(_ element: XCUIElement, _ text: String) throws {
+        try require(element.waitForExistence(timeout: 10), "A required acceptance control is missing.")
+        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", text), object: element)
+        try require(XCTWaiter.wait(for: [expectation], timeout: 10) == .completed, "An acceptance control did not reach its expected state: \(text).")
+        try require(try textValue(element) == text, "The identified native text control has an unexpected String value.")
+    }
+
+    private func require(_ condition: Bool, _ message: String) throws {
+        guard condition else { throw AcceptanceFailure(description: message) }
     }
 }

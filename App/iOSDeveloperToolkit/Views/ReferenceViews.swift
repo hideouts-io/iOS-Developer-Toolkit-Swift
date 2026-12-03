@@ -17,6 +17,20 @@ struct ActivityView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+#if DEBUG
+            if model.evidenceAcceptanceAvailable {
+                HStack {
+                    Button("Run evidence acceptance") {
+                        Task { await model.runEvidenceFinalizationAcceptance() }
+                    }
+                    .accessibilityIdentifier("evidence-acceptance-run")
+                    .disabled(model.evidenceAcceptancePhase != .ready)
+                    Text(model.evidenceAcceptancePhase.rawValue)
+                        .accessibilityLabel(model.evidenceAcceptancePhase.rawValue)
+                        .accessibilityIdentifier("evidence-acceptance-phase")
+                }
+            }
+#endif
             Table(model.journalRecords.reversed(), selection: $selection) {
                 TableColumn("Finished") { Text($0.finishedAt.formatted(date: .omitted, time: .standard)).monospacedDigit() }
                     .width(min: 70, ideal: 80)
@@ -24,6 +38,7 @@ struct ActivityView: View {
                 TableColumn("Target", value: \.target)
                 TableColumn("Outcome") { record in
                     Text(record.outcome.label).foregroundStyle(record.outcome == .succeeded ? Color.green : (record.outcome == .cancelled ? Color.secondary : Color.orange))
+                        .accessibilityIdentifier("session-activity-outcome-\(record.id)")
                 }
                 .width(min: 80, ideal: 100)
                 TableColumn("Duration") { Text(String(format: "%.1f s", Double($0.durationMilliseconds) / 1000)).monospacedDigit() }

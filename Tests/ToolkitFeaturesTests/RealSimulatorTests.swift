@@ -15,6 +15,11 @@ struct RealSimulatorTests {
         try await CLICollectionAcceptance.run()
     }
 
+    @Test(.timeLimit(.minutes(10)))
+    func cliCollectionRejectsGuidedCaseTargetMismatch() async throws {
+        try await CLICollectionAcceptance.runGuidedCaseTargetBinding()
+    }
+
     // A cold first boot on a CI runner can take several minutes.
     @Test(.timeLimit(.minutes(20)))
     func simulatorWorkflowEndToEnd() async throws {
@@ -196,15 +201,30 @@ private enum CLICollectionAcceptance {
         let denied: DirectoryFixture
         let writable: DirectoryFixture
     }
+    private struct ExecutableCandidate {
+        let url: URL
+        let identity: FileIdentity
+        let digest: String
+    }
+    private struct EntrySnapshot: Equatable {
+        let path: String
+        let identity: FileIdentity
+        let contents: [String]?
+        let bytes: Data?
+        let digest: String?
+    }
+    private struct GuidedCaseFixture {
+        let root: URL
+        let identity: FileIdentity
+        let folder: URL
+        let snapshot: [EntrySnapshot]
+    }
 
     static func run() async throws {
-        try require(getuid() != 0 && geteuid() == getuid(), "CLI permission acceptance must run as an ordinary user.")
-        let path = try #require(ProcessInfo.processInfo.environment["IDT_CLI_TEST_EXECUTABLE"], "Set IDT_CLI_TEST_EXECUTABLE to the strict candidate idt executable.")
-        let executable = URL(fileURLWithPath: path).standardizedFileURL
-        try require(path.hasPrefix("/") && executable.lastPathComponent == "idt" && executable == executable.resolvingSymlinksInPath(), "The CLI candidate must be an absolute, resolved idt executable path.")
-        let executableIdentity = try fileIdentity(executable)
-        try require(executableIdentity.mode & S_IFMT == S_IFREG && executableIdentity.owner == getuid() && FileManager.default.isExecutableFile(atPath: executable.path), "The CLI candidate must be an owned regular executable.")
-        let digest = try SecureFileIO.sha256(of: executable)
+        let candidate = try executableCandidate()
+        let executable = candidate.url
+        let executableIdentity = candidate.identity
+        let digest = candidate.digest
         let runner = ProcessCommandRunner()
         let xcrun = try AppleTool.xcrun.locate()
         let fixture = try makeFixture()
@@ -242,6 +262,105 @@ private enum CLICollectionAcceptance {
         }
         try removeFixture(fixture)
         print("[CLI collect acceptance] owned simulator and filesystem roots removed")
+    }
+
+    /// Exercises the real CLI intake boundary without booting or collecting from either simulator.
+    static func runGuidedCaseTargetBinding() async throws {
+        let candidate = try executableCandidate()
+        let runner = ProcessCommandRunner()
+        let xcrun = try AppleTool.xcrun.locate()
+        try await withOwnedSimulator(runner: runner, xcrun: xcrun) { owner in
+            try await withOwnedSimulator(runner: runner, xcrun: xcrun) { other in
+                try require(owner.device.udid != other.device.udid, "The guided case and mismatch target must be distinct owned simulators.")
+                let target = DeviceTarget(kind: .simulator, udid: owner.device.udid, name: owner.device.name, osVersion: nil, usbmuxDeviceID: nil, coreDeviceIdentifier: nil, transport: .local)
+                let fixture = try makeGuidedCaseFixture(target: target)
+                do {
+                    try verifyGuidedCase(fixture)
+                    try verifyExecutable(candidate.url, identity: candidate.identity, digest: candidate.digest)
+                    let mismatch = try await command(runner: runner, executable: candidate.url, arguments: ["collect", "--udid", other.device.udid, "--case-directory", fixture.folder.path, "--duration", "0"], name: "CLI guided-case target mismatch")
+                    try require(mismatch.termination == .exited(1) && mismatch.standardOutput.isEmpty, "The mismatched target must exit normally with status 1 before collection output.")
+                    try require(mismatch.standardErrorText == "error: This case was created for a different device.\n", "The CLI must report the specific guided-case target mismatch before the physical-only guard.")
+                    try verifyGuidedCase(fixture)
+                    try verifyExecutable(candidate.url, identity: candidate.identity, digest: candidate.digest)
+                    let matching = try await command(runner: runner, executable: candidate.url, arguments: ["collect", "--udid", owner.device.udid, "--case-directory", fixture.folder.path, "--duration", "0"], name: "CLI matching guided-case control")
+                    try require(matching.termination == .exited(1) && matching.standardOutput.isEmpty, "The matching target must exit normally with status 1 before collection output.")
+                    try require(matching.standardErrorText == "error: Evidence collection is available for physical devices.\n", "The matching intake must reach the existing physical-only collector guard.")
+                    try verifyGuidedCase(fixture)
+                    try verifyExecutable(candidate.url, identity: candidate.identity, digest: candidate.digest)
+                    print("[CLI guided-case acceptance] mismatch and matching-target control verified; case inventory, identities, permissions, intake and sentinel bytes/SHA-256 unchanged; executable SHA-256 \(candidate.digest)")
+                } catch {
+                    let primary = error
+                    do { try removeRoot(fixture.root, identity: fixture.identity) } catch { Issue.record(error) }
+                    throw primary
+                }
+                try removeRoot(fixture.root, identity: fixture.identity)
+            }
+        }
+        print("[CLI guided-case acceptance] both owned Shutdown simulators and filesystem root removed")
+    }
+
+    private static func executableCandidate() throws -> ExecutableCandidate {
+        try require(getuid() != 0 && geteuid() == getuid(), "CLI collection acceptance must run as an ordinary user.")
+        let path = try #require(ProcessInfo.processInfo.environment["IDT_CLI_TEST_EXECUTABLE"], "Set IDT_CLI_TEST_EXECUTABLE to the strict candidate idt executable.")
+        let executable = URL(fileURLWithPath: path).standardizedFileURL
+        try require(path.hasPrefix("/") && executable.lastPathComponent == "idt" && executable == executable.resolvingSymlinksInPath(), "The CLI candidate must be an absolute, resolved idt executable path.")
+        let identity = try fileIdentity(executable)
+        try require(identity.mode & S_IFMT == S_IFREG && identity.owner == getuid() && FileManager.default.isExecutableFile(atPath: executable.path), "The CLI candidate must be an owned regular executable.")
+        return ExecutableCandidate(url: executable, identity: identity, digest: try SecureFileIO.sha256(of: executable))
+    }
+
+    private static func makeGuidedCaseFixture(target: DeviceTarget) throws -> GuidedCaseFixture {
+        let root = try SecureFileIO.makeTemporaryDirectory(prefix: "cli-guided-case-acceptance")
+        let identity = try fileIdentity(root)
+        do {
+            try require(identity.owner == getuid() && identity.mode == (S_IFDIR | 0o700), "The guided-case root must start as an owned private directory.")
+            try SecureFileIO.writeNewFile(Data("retained guided-case source bytes".utf8), to: root.appendingPathComponent("retained.txt"), mode: 0o600)
+            let (folder, intake) = try CaseWorkflow.createGuidedCase(in: root, target: target, title: "Owned simulator guided case", purpose: "Verify explicit target binding without collecting evidence.", authorized: true)
+            try require(intake.targetUDID == target.udid && intake.targetName == target.name, "The guided case must record the actual owned simulator target.")
+            let snapshot = try guidedCaseSnapshot(root: root, folder: folder)
+            try require(snapshot.first?.identity == identity, "Creating the guided case must retain the original private root identity.")
+            return GuidedCaseFixture(root: root, identity: identity, folder: folder, snapshot: snapshot)
+        } catch {
+            let primary = error
+            do { try removeRoot(root, identity: identity) } catch { Issue.record(error) }
+            throw primary
+        }
+    }
+
+    private static func verifyGuidedCase(_ fixture: GuidedCaseFixture) throws {
+        try require(try guidedCaseSnapshot(root: fixture.root, folder: fixture.folder) == fixture.snapshot, "Guided-case and root inventories, identities, ownership, modes, intake and sentinel bytes/SHA-256 must remain unchanged.")
+    }
+
+    private static func guidedCaseSnapshot(root: URL, folder: URL) throws -> [EntrySnapshot] {
+        let rootSnapshot = try directorySnapshot(root, path: ".")
+        let caseSnapshot = try directorySnapshot(folder, path: folder.lastPathComponent)
+        try require(rootSnapshot.contents == [folder.lastPathComponent, "retained.txt"].sorted(), "The owned root must contain exactly its original guided case and sentinel.")
+        try require(caseSnapshot.contents == (CaseWorkflow.subfolders + [CaseWorkflow.intakeFileName]).sorted(), "The guided case must contain only its intake and three original subfolders, without finalization output.")
+        var result = [rootSnapshot, caseSnapshot]
+        for name in CaseWorkflow.subfolders.sorted() {
+            let child = folder.appendingPathComponent(name)
+            let snapshot = try directorySnapshot(child, path: folder.lastPathComponent + "/" + name)
+            try require(snapshot.contents == [], "The original guided-case subfolders must remain empty.")
+            result.append(snapshot)
+        }
+        result.append(try fileSnapshot(root.appendingPathComponent("retained.txt"), path: "retained.txt"))
+        result.append(try fileSnapshot(folder.appendingPathComponent(CaseWorkflow.intakeFileName), path: folder.lastPathComponent + "/" + CaseWorkflow.intakeFileName))
+        return result
+    }
+
+    private static func directorySnapshot(_ url: URL, path: String) throws -> EntrySnapshot {
+        let identity = try fileIdentity(url)
+        try require(identity.owner == getuid() && identity.mode == (S_IFDIR | 0o700), "Each guided-case directory must retain owned private directory permissions.")
+        return EntrySnapshot(path: path, identity: identity, contents: try contents(url), bytes: nil, digest: nil)
+    }
+
+    private static func fileSnapshot(_ url: URL, path: String) throws -> EntrySnapshot {
+        let identity = try fileIdentity(url)
+        try require(identity.owner == getuid() && identity.mode == (S_IFREG | 0o600), "Each guided-case file must retain owned private regular-file permissions.")
+        let bytes = try Data(contentsOf: url)
+        let digest = try SecureFileIO.sha256(of: url)
+        try require(digest == SecureFileIO.sha256(of: bytes), "Each guided-case file snapshot must bind its bytes to its SHA-256.")
+        return EntrySnapshot(path: path, identity: identity, contents: nil, bytes: bytes, digest: digest)
     }
 
     private static func command(runner: ProcessCommandRunner, executable: URL, arguments: [String], name: String) async throws -> CommandResult {

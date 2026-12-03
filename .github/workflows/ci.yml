@@ -165,6 +165,7 @@ jobs:
               ("DeviceKitTests.SimulatorClientTests", "listsRealSimulators()"),
               ("ToolkitFeaturesTests.RealSimulatorTests", "simulatorWorkflowEndToEnd()"),
               ("ToolkitFeaturesTests.RealSimulatorTests", "cliCollectionReportsPermissionDenialAndPreservesOwnedResources()"),
+              ("ToolkitFeaturesTests.RealSimulatorTests", "cliCollectionRejectsGuidedCaseTargetMismatch()"),
           }
           counts = [suite.get("tests", "") for suite in suites]
           if report.tag != "testsuites" or not suites or any(not count.isdecimal() for count in counts):
@@ -172,9 +173,9 @@ jobs:
           if any(suite.get(key) != "0" for suite in suites for key in ("errors", "failures", "skipped")):
               raise SystemExit("Simulator acceptance suite counters must report zero errors, failures and skips.")
           actual = {(case.get("classname"), case.get("name")) for case in cases}
-          if sum(map(int, counts)) != 3 or len(cases) != 3 or actual != expected:
-              raise SystemExit("Simulator acceptance must execute all three required tests, including actual CLI preparation.")
-          print("Simulator acceptance executed: 3 passed, 0 failed, 0 skipped; actual CLI preparation verified.")
+          if sum(map(int, counts)) != 4 or len(cases) != 4 or actual != expected:
+              raise SystemExit("Simulator acceptance must execute all four required tests, including actual CLI preparation and guided-case target binding.")
+          print("Simulator acceptance executed: 4 passed, 0 failed, 0 skipped; actual CLI preparation and guided-case target binding verified.")
           PY
 
   release-build:

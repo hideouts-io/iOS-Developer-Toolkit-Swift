@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import DeviceKit
@@ -29,6 +30,60 @@ private func withFakeDevice(_ configure: (FakeDeviceServer) -> Void, _ body: (Fa
 private func removeTestBackupRoot(_ root: URL) {
     do { try FileManager.default.removeItem(at: root) }
     catch { Issue.record("Could not remove the task-owned backup fixture: \(error.localizedDescription)") }
+}
+
+private struct BackupTraversalIdentity: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let owner: uid_t
+    let mode: mode_t
+}
+
+private struct BackupTraversalFixture {
+    let directory: URL
+    let identity: BackupTraversalIdentity
+    let root: URL
+    let sentinel: URL
+    let sentinelBytes: Data
+}
+
+private func backupTraversalIdentity(_ url: URL) throws -> BackupTraversalIdentity {
+    var metadata = stat()
+    guard lstat(url.path, &metadata) == 0 else {
+        throw ToolkitError.fileSystem("Could not inspect the owned backup traversal fixture.", path: url.path, underlying: NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: nil))
+    }
+    return BackupTraversalIdentity(device: metadata.st_dev, inode: metadata.st_ino, owner: metadata.st_uid, mode: metadata.st_mode)
+}
+
+/// Two parent traversals leave the backup root but remain within this owned directory.
+private func makeBackupTraversalFixture(prefix: String) throws -> BackupTraversalFixture {
+    let directory = try SecureFileIO.makeTemporaryDirectory(prefix: prefix)
+    let identity = try backupTraversalIdentity(directory)
+    try #require(identity.owner == getuid() && identity.mode == (S_IFDIR | 0o700))
+    let fixture = BackupTraversalFixture(directory: directory, identity: identity, root: directory.appendingPathComponent("workspace/backups"), sentinel: directory.appendingPathComponent("retained.txt"), sentinelBytes: Data("retained outside the backup root".utf8))
+    do {
+        try SecureFileIO.createPrivateDirectory(at: fixture.root)
+        try SecureFileIO.writeNewFile(fixture.sentinelBytes, to: fixture.sentinel, mode: 0o600)
+    } catch {
+        let primary = error
+        removeBackupTraversalFixture(fixture)
+        throw primary
+    }
+    return fixture
+}
+
+private func removeBackupTraversalFixture(_ fixture: BackupTraversalFixture) {
+    do {
+        try #require(try backupTraversalIdentity(fixture.directory) == fixture.identity)
+        try #require(fixture.identity.owner == getuid() && fixture.identity.mode == (S_IFDIR | 0o700))
+        try FileManager.default.removeItem(at: fixture.directory)
+        var metadata = stat()
+        let status = lstat(fixture.directory.path, &metadata)
+        let code = errno
+        try #require(status == -1 && code == ENOENT)
+    } catch {
+        Issue.record(error)
+    }
 }
 
 /// Scripted DeviceLink peer.
@@ -230,9 +285,9 @@ struct BackupAndAFCTests {
                 try await link.messages.send(["DLMessageProcessMessage", ["ErrorCode": 0]], format: .binary)
                 _ = try? await link.messages.receive(timeout: 2)
             }
-            let root = try SecureFileIO.makeTemporaryDirectory(prefix: "backup-test")
-            defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent().appendingPathComponent("escape")) }
-            defer { try? FileManager.default.removeItem(at: root) }
+            let fixture = try makeBackupTraversalFixture(prefix: "backup-test")
+            defer { removeBackupTraversalFixture(fixture) }
+            let root = fixture.root
             let events = LockedValue<[BackupEvent]>([])
             let result = try await DeviceSession.with(server.target, usbmux: server.client) { session in
                 try await MobileBackup2.backup(session, options: BackupOptions(destinationRoot: root, forceFullBackup: true)) { event in
@@ -245,7 +300,8 @@ struct BackupAndAFCTests {
             #expect(FileManager.default.fileExists(atPath: backup.appendingPathComponent("Info.plist").path))
             #expect(try Data(contentsOf: backup.appendingPathComponent("Snapshot/ab/ab12cd")).count == 70_000)
             #expect(!FileManager.default.fileExists(atPath: backup.appendingPathComponent("Snapshot/empty").path))
-            #expect(!FileManager.default.fileExists(atPath: root.deletingLastPathComponent().appendingPathComponent("escape").path))
+            #expect(!FileManager.default.fileExists(atPath: fixture.directory.appendingPathComponent("escape").path))
+            #expect(try Data(contentsOf: fixture.sentinel) == fixture.sentinelBytes)
             let info = try PlistValue.decode(try Data(contentsOf: backup.appendingPathComponent("Info.plist")))
             #expect(info["Target Identifier"]?.stringValue == udid)
             #expect(info["Device Name"]?.stringValue == "Test iPhone")
@@ -270,8 +326,9 @@ struct BackupAndAFCTests {
                 try await link.upload([("../../evil.txt", Data("x".utf8))])
                 _ = try? await link.messages.receive(timeout: 2)
             }
-            let root = try SecureFileIO.makeTemporaryDirectory(prefix: "backup-evil")
-            defer { try? FileManager.default.removeItem(at: root) }
+            let fixture = try makeBackupTraversalFixture(prefix: "backup-evil")
+            defer { removeBackupTraversalFixture(fixture) }
+            let root = fixture.root
             do {
                 _ = try await DeviceSession.with(server.target, usbmux: server.client) { session in
                     try await MobileBackup2.backup(session, options: BackupOptions(destinationRoot: root, forceFullBackup: true)) { _ in }
@@ -280,7 +337,8 @@ struct BackupAndAFCTests {
             } catch let error as ToolkitError {
                 #expect(error.kind == .protocolViolation)
             }
-            #expect(!FileManager.default.fileExists(atPath: root.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("evil.txt").path))
+            #expect(!FileManager.default.fileExists(atPath: fixture.directory.appendingPathComponent("evil.txt").path))
+            #expect(try Data(contentsOf: fixture.sentinel) == fixture.sentinelBytes)
         }
     }
 

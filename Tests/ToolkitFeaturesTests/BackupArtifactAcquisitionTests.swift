@@ -47,6 +47,50 @@ struct BackupArtifactAcquisitionTests {
         #expect(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)) == Set(["Info.plist", "Manifest.db"] + payloads.map { String($0.fileID.prefix(2)) }))
     }
 
+    @Test func generatedSQLiteColumnsKeepTheirNamesAndFollowingValues() throws {
+        let root = try SecureFileIO.makeTemporaryDirectory(prefix: "backup-generated-columns")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ordinary = try payload(root, domain: "HomeDomain", relativePath: "Library/ordinary.db")
+        let withoutRowID = try payload(root, domain: "HomeDomain", relativePath: "Library/without-rowid.db")
+        for (file, suffix) in [(ordinary, ""), (withoutRowID, " WITHOUT ROWID")] {
+            try createSQLite(file.url, statements: [
+                "CREATE TABLE Events (base TEXT PRIMARY KEY, derived TEXT GENERATED ALWAYS AS (base || '.example') VIRTUAL, trailing TEXT, stored TEXT GENERATED ALWAYS AS (trailing || '.stored') STORED)\(suffix)",
+                "INSERT INTO Events (base, trailing) VALUES ('generated', 'tail.example')",
+            ])
+        }
+        try createBackupMetadata(root, payloads: [ordinary, withoutRowID])
+        let snapshots = try [ordinary, withoutRowID].map { ($0, try Data(contentsOf: $0.url)) }
+
+        let acquired = try SecurityEvidenceAcquisition.acquire(request(root, maximumFiles: 100, maximumFileBytes: 1_000_000, maximumTotalBytes: 5_000_000, maximumSQLiteRows: 100), hashTypes: [.sha256])
+
+        #expect(acquired.warnings.isEmpty)
+        for (file, bytes) in snapshots {
+            let records = acquired.observations.filter { $0.artifactPath == file.logicalPath && $0.table == "Events" }
+            #expect(records.count == 4)
+            for (column, value) in [("base", "generated"), ("derived", "generated.example"), ("trailing", "tail.example"), ("stored", "tail.example.stored")] {
+                #expect(records.contains { $0.recordID == "1:\(column)" && $0.observedValue == value })
+            }
+            #expect(acquired.observations.contains { $0.artifactPath == file.logicalPath && $0.observedType == "sha256" && $0.observedValue == hex(SHA256.hash(data: bytes)) })
+            #expect(try Data(contentsOf: file.url) == bytes)
+        }
+    }
+
+    @Test func legalSQLiteTablePrefixKeepsItsRecords() throws {
+        let root = try SecureFileIO.makeTemporaryDirectory(prefix: "backup-table-prefix")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sqlite = try payload(root, domain: "HomeDomain", relativePath: "Library/prefix.db")
+        try createSQLite(sqlite.url, statements: ["CREATE TABLE sqliteAEvents (message TEXT)", "INSERT INTO sqliteAEvents VALUES ('prefix.example')"])
+        let bytes = try Data(contentsOf: sqlite.url)
+        try createBackupMetadata(root, payloads: [sqlite])
+
+        let acquired = try SecurityEvidenceAcquisition.acquire(request(root, maximumFiles: 100, maximumFileBytes: 1_000_000, maximumTotalBytes: 5_000_000, maximumSQLiteRows: 100), hashTypes: [.sha256])
+
+        #expect(acquired.warnings.isEmpty)
+        #expect(acquired.observations.contains { $0.artifactPath == sqlite.logicalPath && $0.table == "sqliteAEvents" && $0.recordID == "1:message" && $0.observedValue == "prefix.example" })
+        #expect(acquired.observations.contains { $0.artifactPath == sqlite.logicalPath && $0.observedType == "sha256" && $0.observedValue == hex(SHA256.hash(data: bytes)) })
+        #expect(try Data(contentsOf: sqlite.url) == bytes)
+    }
+
     @Test func corruptAndUnsupportedArtifactsRetainHashesWithExplicitCoverageWarnings() throws {
         let root = try SecureFileIO.makeTemporaryDirectory(prefix: "backup-corrupt")
         defer { try? FileManager.default.removeItem(at: root) }

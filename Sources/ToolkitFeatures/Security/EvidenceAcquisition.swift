@@ -54,7 +54,7 @@ private final class ReadOnlySQLite {
         if let database { sqlite3_close(database) }
     }
 
-    func rows(_ sql: String, bindings: [Int64]) throws -> (rows: [[String?]], omittedBLOBCells: Int) {
+    func rows(_ sql: String, bindings: [Int64]) throws -> (columns: [String], rows: [[String?]], omittedBLOBCells: Int) {
         guard let database else { throw ToolkitError(.internalInconsistency, message: "The SQLite evidence connection is closed.") }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
@@ -66,12 +66,18 @@ private final class ReadOnlySQLite {
                 throw sqliteError(database, context: "bind", sql: sql)
             }
         }
+        let columns = try (0..<sqlite3_column_count(statement)).map { index -> String in
+            guard let name = sqlite3_column_name(statement, index) else {
+                throw sqliteError(database, context: "read column name", sql: sql)
+            }
+            return String(cString: name)
+        }
         var result: [[String?]] = []
         var omittedBLOBCells = 0
         while true {
             try Task.checkCancellation()
             let status = sqlite3_step(statement)
-            if status == SQLITE_DONE { return (result, omittedBLOBCells) }
+            if status == SQLITE_DONE { return (columns, result, omittedBLOBCells) }
             guard status == SQLITE_ROW else { throw sqliteError(database, context: "read", sql: sql) }
             let count = sqlite3_column_count(statement)
             var row: [String?] = []
@@ -371,7 +377,7 @@ public enum SecurityEvidenceAcquisition {
 
     private static func sqliteObservations(_ file: SecurityEvidenceFile, method: SecurityAcquisitionMethod, maximumRows: Int) throws -> (observations: [EvidenceObservation], warnings: [String]) {
         let database = try ReadOnlySQLite(url: file.url)
-        let tables = try database.rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 101", bindings: []).rows.compactMap { $0.first ?? nil }
+        let tables = try database.rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name LIMIT 101", bindings: []).rows.compactMap { $0.first ?? nil }
         var observations: [EvidenceObservation] = []
         var warnings: [String] = []
         var remaining = maximumRows
@@ -383,18 +389,17 @@ public enum SecurityEvidenceAcquisition {
         for table in tables.prefix(100) {
             try Task.checkCancellation()
             let quoted = "\"\(table.replacingOccurrences(of: "\"", with: "\"\""))\""
-            let columns = try database.rows("PRAGMA table_info(\(quoted))", bindings: []).rows.compactMap { $0.count > 1 ? $0[1] : nil }
-            guard !columns.isEmpty else { continue }
             if remaining == 0 {
                 if !(try database.rows("SELECT 1 FROM \(quoted) LIMIT 1", bindings: []).rows).isEmpty { totalRowBudgetReached = true }
                 continue
             }
             let limit = min(remaining, 5_000)
-            let query: (rows: [[String?]], omittedBLOBCells: Int)
+            let query: (columns: [String], rows: [[String?]], omittedBLOBCells: Int)
             let hasRowID: Bool
             do { query = try database.rows("SELECT rowid, * FROM \(quoted) LIMIT ?", bindings: [Int64(limit + 1)]); hasRowID = true }
             catch is CancellationError { throw CancellationError() }
             catch { query = try database.rows("SELECT * FROM \(quoted) LIMIT ?", bindings: [Int64(limit + 1)]); hasRowID = false }
+            let columns = hasRowID ? Array(query.columns.dropFirst()) : query.columns
             let rows = query.rows
             omittedBLOBCells += query.omittedBLOBCells
             if rows.count > limit {

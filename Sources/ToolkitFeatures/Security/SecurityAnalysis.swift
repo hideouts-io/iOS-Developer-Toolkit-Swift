@@ -311,10 +311,13 @@ public enum SecurityAnalysisEngine {
 
     private static func excerpt(_ value: String, range: Range<String.Index>?) -> String {
         guard let range else { return String(value.replacingOccurrences(of: "\n", with: " ").prefix(320)) }
-        let start = value.index(range.lowerBound, offsetBy: -min(80, value.distance(from: value.startIndex, to: range.lowerBound)))
+        let contextBudget = max(0, 320 - value.distance(from: range.lowerBound, to: range.upperBound))
+        let precedingCount = min(80, min(contextBudget, value.distance(from: value.startIndex, to: range.lowerBound)))
+        let start = value.index(range.lowerBound, offsetBy: -precedingCount)
         let remaining = value.distance(from: range.upperBound, to: value.endIndex)
-        let end = value.index(range.upperBound, offsetBy: min(80, remaining))
-        return String(value[start..<end].replacingOccurrences(of: "\n", with: " ").prefix(320))
+        let end = value.index(range.upperBound, offsetBy: min(80, min(contextBudget - precedingCount, remaining)))
+        // CRLF is one Character; flatten it before LF to preserve the excerpt budget.
+        return String(value[start..<end].replacingOccurrences(of: "\r\n", with: " ").replacingOccurrences(of: "\n", with: " ").prefix(320))
     }
 
     private static func flattenJSON(_ value: JSONValue, prefix: String) -> [(String, String)] {

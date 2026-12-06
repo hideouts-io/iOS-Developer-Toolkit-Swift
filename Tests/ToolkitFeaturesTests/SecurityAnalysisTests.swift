@@ -104,6 +104,64 @@ struct SecurityAnalysisTests {
         #expect(exported.findings.first { $0.artifactPath == "spaced-case.txt" }?.observedValue.contains("https://bad.example/Path?Token=Yes") == true)
     }
 
+    @Test func fittingURLTokensRemainWholeInBoundedFindingAndJSONExcerpts() async throws {
+        let directory = try SecureFileIO.makeTemporaryDirectory(prefix: "security-url-excerpt")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let observedPrefix = "HTTPS://BAD.EXAMPLE:443/"
+        for length in [240, 241, 280, 320, 321] {
+            let path = String(repeating: "a", count: length - observedPrefix.count)
+            let observedToken = observedPrefix + path
+            let indicator = "https://bad.example/" + path
+            let evidence = directory.appendingPathComponent("evidence-\(length).txt")
+            let content = Data((String(repeating: "before ", count: 20) + observedToken + String(repeating: " after", count: 20)).utf8)
+            try SecureFileIO.writeNewFile(content, to: evidence)
+            let ioc = directory.appendingPathComponent("ioc-\(length).json")
+            let intelligenceBytes = Data("{\"indicators\":[{\"id\":\"long-url\",\"type\":\"url\",\"value\":\"\(indicator)\"}]}".utf8)
+            try SecureFileIO.writeNewFile(intelligenceBytes, to: ioc)
+
+            let report = try await SecurityAnalysisEngine.analyze(request(evidence, method: .importedEvidence, intelligence: [try load(ioc)]))
+            #expect(report.scannerExecutions.map(\.status) == [.completed])
+            #expect(report.findings.count == 1)
+            let finding = try #require(report.findings.first)
+            #expect(finding.observedValue.count <= 320)
+            if length <= 320 { #expect(finding.observedValue.contains(observedToken)) }
+            let destination = directory.appendingPathComponent("report-\(length).json")
+            try SecurityReportWriter.write(report, format: .json, to: destination)
+            let exported = try JSONDecoder().decode(SecurityAnalysisReport.self, from: Data(contentsOf: destination))
+            #expect(exported.findings.count == 1)
+            let exportedFinding = try #require(exported.findings.first)
+            #expect(exportedFinding.observedValue == finding.observedValue)
+            if length <= 320 { #expect(exportedFinding.observedValue.contains(observedToken)) }
+            #expect(try Data(contentsOf: evidence) == content)
+            #expect(try Data(contentsOf: ioc) == intelligenceBytes)
+        }
+    }
+
+    @Test func JSONURLExcerptsPreserveFittingTokensAfterLineBreakNormalization() async throws {
+        let directory = try SecureFileIO.makeTemporaryDirectory(prefix: "security-json-url-excerpt")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let token = "https://bad.example/" + String(repeating: "a", count: 260)
+        let evidence = directory.appendingPathComponent("evidence.json")
+        let content = try JSONSerialization.data(withJSONObject: [String(repeating: "\r\n", count: 40) + token], options: [])
+        try SecureFileIO.writeNewFile(content, to: evidence)
+        let ioc = directory.appendingPathComponent("ioc.json")
+        let intelligenceBytes = Data("{\"indicators\":[{\"id\":\"json-url\",\"type\":\"url\",\"value\":\"\(token)\"}]}".utf8)
+        try SecureFileIO.writeNewFile(intelligenceBytes, to: ioc)
+
+        let report = try await SecurityAnalysisEngine.analyze(request(evidence, method: .importedEvidence, intelligence: [try load(ioc)]))
+        #expect(report.scannerExecutions.map(\.status) == [.completed])
+        #expect(report.findings.count == 1)
+        let finding = try #require(report.findings.first)
+        #expect(finding.observedValue.count <= 320)
+        #expect(finding.observedValue.contains(token))
+        let destination = directory.appendingPathComponent("report.json")
+        try SecurityReportWriter.write(report, format: .json, to: destination)
+        let exported = try JSONDecoder().decode(SecurityAnalysisReport.self, from: Data(contentsOf: destination))
+        #expect(exported.findings.first?.observedValue.contains(token) == true)
+        #expect(try Data(contentsOf: evidence) == content)
+        #expect(try Data(contentsOf: ioc) == intelligenceBytes)
+    }
+
     @Test func unsupportedURLIndicatorFailsTheNativeScanExplicitly() async throws {
         let directory = try SecureFileIO.makeTemporaryDirectory(prefix: "security-unsupported-url")
         defer { try? FileManager.default.removeItem(at: directory) }

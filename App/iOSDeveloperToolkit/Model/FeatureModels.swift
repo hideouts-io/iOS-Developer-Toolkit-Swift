@@ -44,26 +44,26 @@ final class AppsModel {
     var selection: Set<AppRow.ID> = []
     var isLoading = false
     private var refreshID = UUID()
-    private var inventoryID = UUID()
+    private var inventoryID: UUID?
     private var refreshOperation: RunningOperation?
     private var changingApps: Set<String> = []
 
     func selectionChanged() {
         selection = []
         refreshID = UUID()
-        inventoryID = UUID()
+        inventoryID = nil
         refreshOperation?.cancel()
         refreshOperation = nil
         isLoading = false
     }
 
     func canAct(on row: AppRow, device: Device, selectedTarget: DeviceTarget?) -> Bool {
-        selectedTarget == device.target && loadedFor == device.target && rows.contains(row) && !isLoading
+        inventoryID != nil && selectedTarget == device.target && loadedFor == device.target && rows.contains(row) && !isLoading
             && !changingApps.contains(row.id) && device.kind != .demo
     }
 
     func prepareAction(for row: AppRow, device: Device, selectedTarget: DeviceTarget?) throws -> AppInventoryAction {
-        guard canAct(on: row, device: device, selectedTarget: selectedTarget) else {
+        guard let inventoryID, canAct(on: row, device: device, selectedTarget: selectedTarget) else {
             throw ToolkitError(.invalidInput, message: "Load the current device’s apps before using this row.", recovery: "Refresh Installed Apps and choose the app again.", technicalDetail: nil)
         }
         return AppInventoryAction(row: row, device: device, inventoryID: inventoryID)
@@ -93,7 +93,7 @@ final class AppsModel {
         let sizes = calculateSizes
         let generation = UUID()
         refreshID = generation
-        inventoryID = UUID()
+        inventoryID = nil
         refreshOperation?.cancel()
         selection = []
         isLoading = true

@@ -226,8 +226,10 @@ final class AppModel {
     }
 
     private func apply(_ snapshot: DiscoverySnapshot) {
+        let previousTarget = selectedTarget
         let previous = Set(self.snapshot.devices.map(\.id))
         self.snapshot = snapshot
+        if selectedTarget != previousTarget { apps.selectionChanged() }
         let current = Set(snapshot.devices.map(\.id))
         if let selectedDeviceID, !demoMode || selectedDeviceID != DemoMode.device.id, !current.contains(selectedDeviceID), previous.contains(selectedDeviceID) {
             statusMessage = "The selected device disconnected."

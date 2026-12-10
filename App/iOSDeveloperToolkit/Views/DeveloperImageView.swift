@@ -10,7 +10,6 @@ import ToolkitFeatures
 struct DeveloperImageView: View {
     @Environment(AppModel.self) private var model
     @State private var confirmation: PendingConfirmation?
-    @State private var inventory: DeveloperImageHostInventory?
 
     var body: some View {
         WorkspacePage(workspace: .developerImage) {
@@ -40,7 +39,7 @@ struct DeveloperImageView: View {
         .sheet(item: $confirmation) { pending in
             ConfirmationSheet(title: pending.title, detail: pending.detail, requirement: pending.requirement, target: pending.target, commandPreview: nil, onConfirm: pending.action)
         }
-        .task(id: model.developerImage.folders) { reloadInventory() }
+        .task(id: model.developerImage.folders) { await reloadInventory() }
     }
 
     private var mountMethod: some View {
@@ -67,7 +66,7 @@ struct DeveloperImageView: View {
     private func imagesOnThisMac(_ device: Device) -> some View {
         let images = model.developerImage
         return Card(title: "Images on this Mac", systemImage: "internaldrive", subtitle: "iOS 17 and later use the personalized image that Xcode installs. iOS 16 and earlier need the image for that exact iOS version, from Xcode or a folder you add.") {
-            if let inventory {
+            if let inventory = images.inventory {
                 if inventory.personalized.isEmpty && inventory.legacy.isEmpty {
                     Label("No developer images found. Install Xcode and open it once, or add a folder that contains one.", systemImage: "exclamationmark.triangle")
                         .font(.callout)
@@ -135,13 +134,9 @@ struct DeveloperImageView: View {
         }
     }
 
-    private func reloadInventory() {
-        let folders = model.developerImage.folders
+    private func reloadInventory() async {
         let coreDevice = model.selectedDevice?.supportsCoreDevice ?? false
-        Task.detached(priority: .userInitiated) {
-            let found = DeveloperImageHostInventory.discover(userFolders: folders, coreDeviceAvailable: coreDevice)
-            await MainActor.run { inventory = found }
-        }
+        await model.developerImage.reloadInventory(coreDeviceAvailable: coreDevice)
     }
 
     private func runAction(_ id: String, _ device: Device) {
@@ -151,7 +146,7 @@ struct DeveloperImageView: View {
         Task {
             if let result = await model.run(action.title, workspace: .developerImage, target: target, transport: action.mechanism, { _ in try await executor.execute(action, target: target, values: [:]) }) {
                 model.statusMessage = result.summary
-                reloadInventory()
+                await reloadInventory()
             }
         }
     }

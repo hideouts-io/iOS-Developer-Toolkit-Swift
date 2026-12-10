@@ -11,23 +11,87 @@ final class DeveloperImageModel {
     private(set) var statuses: [String: DeveloperImageStatus] = [:]
     private(set) var checking: Set<String> = []
     private(set) var working: Set<String> = []
+    private(set) var inventory: DeveloperImageHostInventory?
+    private var inventoryGeneration: UUID?
+    private var inventoryTasks: [UUID: Task<Void, Never>] = [:]
+    private var inventoryStopping = false
+    private let inventoryDiscovery: @Sendable ([URL], Bool) async -> DeveloperImageHostInventory
 
     /// Folders with developer images, in addition to the one Xcode installs.
     var folders: [URL] {
-        didSet { UserDefaults.standard.set(folders.map(\.path), forKey: "developerImageFolders") }
+        didSet {
+            UserDefaults.standard.set(folders.map(\.path), forKey: "developerImageFolders")
+            inventoryTasks.values.forEach { $0.cancel() }
+            inventoryGeneration = nil
+            inventory = nil
+        }
     }
 
     var mechanism: DeveloperImageMechanism {
         didSet { UserDefaults.standard.set(mechanism.rawValue, forKey: "developerImageMechanism") }
     }
 
-    init() {
+    convenience init() {
+        self.init(inventoryDiscovery: { folders, available in
+            DeveloperImageHostInventory.discover(userFolders: folders, coreDeviceAvailable: available)
+        })
+    }
+
+    init(inventoryDiscovery: @escaping @Sendable ([URL], Bool) async -> DeveloperImageHostInventory) {
+        self.inventoryDiscovery = inventoryDiscovery
         folders = (UserDefaults.standard.stringArray(forKey: "developerImageFolders") ?? []).map { URL(fileURLWithPath: $0, isDirectory: true) }
         mechanism = UserDefaults.standard.string(forKey: "developerImageMechanism").flatMap(DeveloperImageMechanism.init(rawValue:)) ?? .automatic
     }
 
     func status(for device: Device) -> DeveloperImageStatus? { statuses[device.id] }
     func isBusy(_ device: Device) -> Bool { checking.contains(device.id) || working.contains(device.id) }
+
+    /// Publishes only the current folder inventory, including when a cancelled filesystem scan
+    /// finishes after a newer reload. The caller retains ownership until discovery returns.
+    func reloadInventory(coreDeviceAvailable: Bool) async {
+        guard !Task.isCancelled, !inventoryStopping else { return }
+        if let inventoryGeneration { inventoryTasks[inventoryGeneration]?.cancel() }
+        let generation = UUID()
+        inventoryGeneration = generation
+        inventory = nil
+        let capturedFolders = folders
+        let inventoryDiscovery = inventoryDiscovery
+        let worker = Task.detached(priority: .userInitiated) {
+            await inventoryDiscovery(capturedFolders, coreDeviceAvailable)
+        }
+        let owner = Task { [weak self] in
+            let found = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            self?.finishInventory(Task.isCancelled || worker.isCancelled ? nil : found, generation: generation, capturedFolders: capturedFolders)
+        }
+        inventoryTasks[generation] = owner
+        await withTaskCancellationHandler { await owner.value } onCancel: { owner.cancel() }
+    }
+
+    private func finishInventory(_ found: DeveloperImageHostInventory?, generation: UUID, capturedFolders: [URL]) {
+        defer { inventoryTasks[generation] = nil }
+        guard inventoryGeneration == generation else { return }
+        inventoryGeneration = nil
+        guard !inventoryStopping, folders == capturedFolders, let found else { return }
+        inventory = found
+    }
+
+    /// Retains every obsolete scan until both filesystem work and publication cleanup finish.
+    func stopInventory() async {
+        if inventoryStopping {
+            for owner in Array(inventoryTasks.values) { await owner.value }
+            return
+        }
+        inventoryStopping = true
+        inventoryGeneration = nil
+        let owners = Array(inventoryTasks.values)
+        owners.forEach { $0.cancel() }
+        for owner in owners { await owner.value }
+        inventoryStopping = false
+    }
 
     private func manager(_ app: AppModel) -> DeveloperImageManager {
         DeveloperImageManager(coreDevice: CoreDeviceClient(runner: app.runner))

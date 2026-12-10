@@ -21,6 +21,7 @@ final class DeveloperImageModel {
     var folders: [URL] {
         didSet {
             UserDefaults.standard.set(folders.map(\.path), forKey: "developerImageFolders")
+            guard folders != oldValue else { return }
             inventoryTasks.values.forEach { $0.cancel() }
             inventoryGeneration = nil
             inventory = nil

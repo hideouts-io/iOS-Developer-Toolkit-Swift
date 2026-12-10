@@ -181,6 +181,8 @@ final class AppModel {
         journalTask?.cancel()
         let discovery = self.discovery
         Task { await discovery.stop() }
+        let developerImage = self.developerImage
+        Task { await developerImage.stopInventory() }
         logs.stopAll()
         location.stopPlayback()
         security.cancel()

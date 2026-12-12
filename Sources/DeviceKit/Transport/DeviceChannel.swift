@@ -169,12 +169,21 @@ package final class InboundBuffer: ChannelInboundHandler, @unchecked Sendable {
         case tls(CheckedContinuation<Void, Error>)
     }
 
+    private struct PendingRead {
+        let identifier: UUID
+        let waiter: Waiter
+    }
+
     private let lock = NSLock()
     private var buffer = Data()
     private var closed = false
     private var failure: Error?
-    private var waiter: Waiter?
+    private var waiter: PendingRead?
     private var tlsCompleted = false
+
+    /// Whether an operation is registered for inbound data or the TLS handshake.
+    var hasPendingWaiter: Bool { lock.withLock { waiter != nil } }
+
     /// Hard ceiling on buffered, unread bytes to bound memory if a peer floods the stream.
     private let maximumBufferedBytes = 256 * 1024 * 1024
 
@@ -231,7 +240,7 @@ package final class InboundBuffer: ChannelInboundHandler, @unchecked Sendable {
     /// Must be called with the lock held. Returns a closure that resumes the waiter outside it.
     private func takeSatisfiedWaiter() -> (() -> Void)? {
         guard let waiter else { return nil }
-        switch waiter {
+        switch waiter.waiter {
         case .bytes(let count, let continuation):
             if buffer.count >= count {
                 self.waiter = nil
@@ -274,29 +283,36 @@ package final class InboundBuffer: ChannelInboundHandler, @unchecked Sendable {
     )
 
     private func install(_ makeWaiter: (CheckedContinuation<Void, Error>) -> Waiter) async throws {
+        let identifier = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 if waiter != nil {
                     lock.unlock()
                     continuation.resume(throwing: ToolkitError(.internalInconsistency, message: "Two readers used one device connection."))
                     return
                 }
-                waiter = makeWaiter(continuation)
+                waiter = PendingRead(identifier: identifier, waiter: makeWaiter(continuation))
                 let resume = takeSatisfiedWaiter()
                 lock.unlock()
                 resume?()
             }
         } onCancel: {
             lock.lock()
-            let pending = waiter
+            guard let pending = waiter, pending.identifier == identifier else {
+                lock.unlock()
+                return
+            }
             waiter = nil
             lock.unlock()
-            switch pending {
+            switch pending.waiter {
             case .bytes(_, let continuation), .anyBytes(let continuation), .tls(let continuation):
                 continuation.resume(throwing: CancellationError())
-            case .none:
-                break
             }
         }
     }

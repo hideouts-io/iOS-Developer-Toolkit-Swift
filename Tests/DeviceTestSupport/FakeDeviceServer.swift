@@ -55,6 +55,8 @@ public final class FakeDeviceServer: @unchecked Sendable {
     private var nextPort: UInt16 = 49_152
     private let lock = NSLock()
     private var serverChannel: Channel?
+    private var discoveryListener: DeviceChannel?
+    private var discoveryListenerReady = false
     public private(set) var receivedServiceRequests: [PlistValue] = []
 
     public init() throws {
@@ -95,8 +97,41 @@ public final class FakeDeviceServer: @unchecked Sendable {
     }
 
     public func stop() async {
+        let listener = lock.withLock {
+            let connection = discoveryListener
+            discoveryListener = nil
+            discoveryListenerReady = false
+            return connection
+        }
+        await listener?.close()
         try? await serverChannel?.close().get()
         try? FileManager.default.removeItem(at: directory)
+    }
+
+    /// Initial Listen frames have been flushed before controlled events can be sent.
+    public var hasDiscoveryListener: Bool { lock.withLock { discoveryListenerReady } }
+
+    public func sendDiscoveryEvent(_ event: USBMuxEvent) async throws {
+        guard let listener = lock.withLock({ discoveryListenerReady ? discoveryListener : nil }) else {
+            throw ToolkitError(.internalInconsistency, message: "The controlled discovery listener is not ready.")
+        }
+        let message: PlistValue
+        switch event {
+        case .attached(let device):
+            var properties: [String: PlistValue] = [
+                "SerialNumber": .string(device.serialNumber),
+                "ConnectionType": .string(device.connectionType),
+                "DeviceID": .integer(Int64(device.deviceID)),
+            ]
+            if let productID = device.productID { properties["ProductID"] = .integer(Int64(productID)) }
+            if let locationID = device.locationID { properties["LocationID"] = .integer(Int64(locationID)) }
+            message = ["MessageType": "Attached", "DeviceID": .integer(Int64(device.deviceID)), "Properties": .dictionary(properties)]
+        case .detached(let deviceID):
+            message = ["MessageType": "Detached", "DeviceID": .integer(Int64(deviceID))]
+        case .paired(let deviceID):
+            message = ["MessageType": "Paired", "DeviceID": .integer(Int64(deviceID))]
+        }
+        try await send(message, on: listener)
     }
 
     // MARK: usbmuxd
@@ -134,10 +169,25 @@ public final class FakeDeviceServer: @unchecked Sendable {
             case "ReadBUID":
                 try await send(["BUID": .string(TestPairing.systemBUID)], on: connection)
             case "Listen":
+                lock.withLock {
+                    discoveryListener = connection
+                    discoveryListenerReady = false
+                }
+                defer {
+                    lock.withLock {
+                        if discoveryListener === connection {
+                            discoveryListener = nil
+                            discoveryListenerReady = false
+                        }
+                    }
+                }
                 try await send(["MessageType": "Result", "Number": 0], on: connection)
                 try await send(attachedMessage, on: connection)
                 if listenSendsDetach {
                     try await send(["MessageType": "Detached", "DeviceID": .integer(Int64(deviceID))], on: connection)
+                }
+                lock.withLock {
+                    if discoveryListener === connection { discoveryListenerReady = true }
                 }
                 _ = try? await connection.readSome()
             case "Connect":

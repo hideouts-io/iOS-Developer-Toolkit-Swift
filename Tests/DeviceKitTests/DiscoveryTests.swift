@@ -273,7 +273,7 @@ private func withControlledDiscovery(name: String, body: @Sendable (ControlledDi
     let discovery = DeviceDiscovery(configuration: configuration, enrichDevice: { device, usbmux in
         let actual = await DeviceDiscovery.enrich(device, usbmux: usbmux)
         return await results.hold(actual)
-    })
+    }, listUSBMuxDevices: { try await $0.listDevices() })
     let fixture = ControlledDiscovery(server: server, results: results, discovery: discovery)
     do {
         try await server.start()

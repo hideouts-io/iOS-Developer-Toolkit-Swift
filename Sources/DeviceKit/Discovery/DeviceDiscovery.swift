@@ -162,8 +162,10 @@ public actor DeviceDiscovery {
 
     private let configuration: Configuration
     private let enrichDevice: @Sendable (USBMuxDevice, USBMuxClient) async -> LockdownEnrichment
+    private let listUSBMuxDevices: @Sendable (USBMuxClient) async throws -> [USBMuxDevice]
     private let logger = ToolkitLog.deviceDiscovery
     private var usbmuxDevices: [Int: USBMuxDevice] = [:]
+    private var usbmuxRefreshGeneration: UUID?
     private var enrichment: [String: LockdownEnrichment] = [:]
     private var enrichmentTasks: [String: EnrichmentTask] = [:]
     private var coreDeviceRecords: [CoreDeviceRecord] = []
@@ -179,11 +181,13 @@ public actor DeviceDiscovery {
     public init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
         enrichDevice = { device, usbmux in await Self.enrich(device, usbmux: usbmux) }
+        listUSBMuxDevices = { try await $0.listDevices() }
     }
 
-    init(configuration: Configuration, enrichDevice: @escaping @Sendable (USBMuxDevice, USBMuxClient) async -> LockdownEnrichment) {
+    init(configuration: Configuration, enrichDevice: @escaping @Sendable (USBMuxDevice, USBMuxClient) async -> LockdownEnrichment, listUSBMuxDevices: @escaping @Sendable (USBMuxClient) async throws -> [USBMuxDevice]) {
         self.configuration = configuration
         self.enrichDevice = enrichDevice
+        self.listUSBMuxDevices = listUSBMuxDevices
     }
 
     /// Captures the actual current operations independently of buffered snapshot delivery.
@@ -237,6 +241,7 @@ public actor DeviceDiscovery {
     }
 
     public func stop() {
+        usbmuxRefreshGeneration = nil
         tasks.forEach { $0.cancel() }
         tasks.removeAll()
         pendingEnrichmentTasks.forEach { $0.cancel() }
@@ -253,10 +258,12 @@ public actor DeviceDiscovery {
     /// Explicit refresh ("Refresh" button, ⌘R).
     public func refreshAll() async {
         guard !Task.isCancelled else { return }
-        await refreshUSBMuxList()
+        guard let generation = await refreshUSBMuxList(),
+              !Task.isCancelled, usbmuxRefreshGeneration == generation else { return }
         async let core: Void = refreshCoreDevice()
         async let sims: Void = refreshSimulators()
         _ = await (core, sims)
+        guard !Task.isCancelled, usbmuxRefreshGeneration == generation else { return }
         for device in usbmuxDevices.values { scheduleEnrichment(device, force: true) }
     }
 
@@ -271,7 +278,7 @@ public actor DeviceDiscovery {
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
                 continue
             }
-            await refreshUSBMuxList()
+            _ = await refreshUSBMuxList()
             do {
                 for try await event in configuration.usbmux.listen() {
                     backoff = 1
@@ -285,17 +292,24 @@ public actor DeviceDiscovery {
         }
     }
 
-    private func refreshUSBMuxList() async {
+    /// Returns the accepted request identity, including for a genuine current source failure.
+    private func refreshUSBMuxList() async -> UUID? {
+        guard !Task.isCancelled else { return nil }
+        let generation = UUID()
+        usbmuxRefreshGeneration = generation
         do {
-            let devices = try await configuration.usbmux.listDevices()
+            let devices = try await listUSBMuxDevices(configuration.usbmux)
+            guard !Task.isCancelled, usbmuxRefreshGeneration == generation else { return nil }
             usbmuxDevices = Dictionary(devices.map { ($0.deviceID, $0) }, uniquingKeysWith: { $1 })
             snapshot.usbmux = .available(count: Set(devices.map(\.udid)).count)
             for device in devices { scheduleEnrichment(device, force: false) }
         } catch {
+            guard !Task.isCancelled, usbmuxRefreshGeneration == generation else { return nil }
             usbmuxDevices = [:]
             snapshot.usbmux = .unavailable(reason: (error as? ToolkitError)?.message ?? error.localizedDescription)
         }
         publish()
+        return generation
     }
 
     private func handle(_ event: USBMuxEvent) async {

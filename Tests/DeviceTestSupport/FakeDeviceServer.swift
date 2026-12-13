@@ -57,6 +57,7 @@ public final class FakeDeviceServer: @unchecked Sendable {
     private var serverChannel: Channel?
     private var discoveryListener: DeviceChannel?
     private var discoveryListenerReady = false
+    private var listedDevices: [USBMuxDevice]?
     public private(set) var receivedServiceRequests: [PlistValue] = []
 
     public init() throws {
@@ -81,6 +82,11 @@ public final class FakeDeviceServer: @unchecked Sendable {
 
     public func register(service name: String, handler: @escaping ServiceHandler) {
         lock.withLock { services[name] = handler }
+    }
+
+    /// Sets the typed device records returned by subsequent real ListDevices exchanges.
+    public func setListedDevices(_ devices: [USBMuxDevice]) {
+        lock.withLock { listedDevices = devices }
     }
 
     public func start() async throws {
@@ -118,14 +124,7 @@ public final class FakeDeviceServer: @unchecked Sendable {
         let message: PlistValue
         switch event {
         case .attached(let device):
-            var properties: [String: PlistValue] = [
-                "SerialNumber": .string(device.serialNumber),
-                "ConnectionType": .string(device.connectionType),
-                "DeviceID": .integer(Int64(device.deviceID)),
-            ]
-            if let productID = device.productID { properties["ProductID"] = .integer(Int64(productID)) }
-            if let locationID = device.locationID { properties["LocationID"] = .integer(Int64(locationID)) }
-            message = ["MessageType": "Attached", "DeviceID": .integer(Int64(device.deviceID)), "Properties": .dictionary(properties)]
+            message = Self.attachmentMessage(device)
         case .detached(let deviceID):
             message = ["MessageType": "Detached", "DeviceID": .integer(Int64(deviceID))]
         case .paired(let deviceID):
@@ -137,17 +136,18 @@ public final class FakeDeviceServer: @unchecked Sendable {
     // MARK: usbmuxd
 
     private var attachedMessage: PlistValue {
-        [
-            "MessageType": "Attached",
-            "DeviceID": .integer(Int64(deviceID)),
-            "Properties": [
-                "SerialNumber": .string(serial),
-                "ConnectionType": "USB",
-                "DeviceID": .integer(Int64(deviceID)),
-                "ProductID": 4776,
-                "LocationID": 1,
-            ],
+        Self.attachmentMessage(USBMuxDevice(deviceID: deviceID, udid: serial, connectionType: "USB", productID: 4776, locationID: 1))
+    }
+
+    private static func attachmentMessage(_ device: USBMuxDevice) -> PlistValue {
+        var properties: [String: PlistValue] = [
+            "SerialNumber": .string(device.serialNumber),
+            "ConnectionType": .string(device.connectionType),
+            "DeviceID": .integer(Int64(device.deviceID)),
         ]
+        if let productID = device.productID { properties["ProductID"] = .integer(Int64(productID)) }
+        if let locationID = device.locationID { properties["LocationID"] = .integer(Int64(locationID)) }
+        return ["MessageType": "Attached", "DeviceID": .integer(Int64(device.deviceID)), "Properties": .dictionary(properties)]
     }
 
     private func send(_ value: PlistValue, on connection: DeviceChannel) async throws {
@@ -159,7 +159,9 @@ public final class FakeDeviceServer: @unchecked Sendable {
             let message = try await USBMuxClient.readMessage(from: connection, timeout: 10)
             switch message["MessageType"]?.stringValue {
             case "ListDevices":
-                try await send(["DeviceList": [attachedMessage]], on: connection)
+                let override = lock.withLock { listedDevices }
+                let messages: [PlistValue] = override.map { $0.map(Self.attachmentMessage) } ?? [attachedMessage]
+                try await send(["DeviceList": .array(messages)], on: connection)
             case "ReadPairRecord":
                 if pairRecordAvailable, message["PairRecordID"]?.stringValue == serial {
                     try await send(["PairRecordData": .data(try TestPairing.pairRecord.encoded(format: .binary))], on: connection)

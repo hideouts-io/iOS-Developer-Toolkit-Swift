@@ -81,8 +81,17 @@ struct RealSimulatorTests {
         defer { try? FileManager.default.removeItem(at: dvtFolder) }
         let trace = dvtFolder.appendingPathComponent("logging.trace")
         var dvtLines: [LogLine] = []
+        var parsedDataLines = 0
+        var structuredDataLines = 0
         do {
-            for try await chunk in CollectedLogs.stream(.dvt, target: target, seconds: 3, artifact: trace, runner: ProcessCommandRunner()) { dvtLines += chunk.lines }
+            for try await chunk in CollectedLogs.stream(.dvt, target: target, seconds: 3, artifact: trace, runner: DVTDiagnosticRunner(runner: ProcessCommandRunner())) {
+                if !chunk.spoolBytes.isEmpty {
+                    parsedDataLines += chunk.lines.count
+                    structuredDataLines += chunk.lines.filter { $0.timestamp != nil && $0.process != nil && $0.subsystem != nil }.count
+                }
+                dvtLines += chunk.lines
+            }
+            print("[dvt diagnostic] phase=consumer parsed_data_lines=\(parsedDataLines) structured_data_lines=\(structuredDataLines)")
             let recorded = dvtLines.filter { $0.level != "note" }
             print("[simulator e2e] DVT logging: \(recorded.count) lines")
             #expect(FileManager.default.fileExists(atPath: trace.path))

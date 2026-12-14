@@ -95,6 +95,7 @@ struct CommandRunnerTests {
         let directory = try SecureFileIO.makeTemporaryDirectory(prefix: "owned-command")
         defer { try? FileManager.default.removeItem(at: directory) }
         let barrier = directory.appendingPathComponent("exit-barrier")
+        let childPIDFile = directory.appendingPathComponent("child-pid")
         try #require(mkfifo(barrier.path, 0o600) == 0)
         let descriptor = open(barrier.path, O_RDWR | O_NONBLOCK)
         try #require(descriptor >= 0)
@@ -102,16 +103,41 @@ struct CommandRunnerTests {
         // The child acknowledges SIGTERM but waits for a test-controlled release before exit.
         // A FIFO makes each assertion depend on a real process state rather than a delay.
         let script = """
-        trap 'printf "cancel received\\n"; IFS= read -r release < "$1"; printf "after release\\n"; exit 0' TERM
+        child=
+        trap '
+            result=$?
+            trap - EXIT TERM
+            if [ -n "$child" ]; then
+                if kill -TERM "$child"; then
+                    wait "$child"; child_status=$?
+                    child=
+                    if [ "$child_status" -ne 143 ]; then
+                        printf "owned child wait failed\\n" >&2
+                        [ "$result" -ne 0 ] || result=6
+                    fi
+                else
+                    wait "$child"; child_status=$?
+                    child=
+                    printf "owned child termination failed\\n" >&2
+                    [ "$result" -ne 0 ] || result=7
+                fi
+            fi
+            exit "$result"
+        ' EXIT
+        trap 'printf "cancel received\\n"; IFS= read -r release < "$1" || exit 2; printf "after release\\n"; exit 0' TERM
+        sleep 30 & child=$!
+        printf '%s\\n' "$child" > "$2" || exit 5
         printf 'ready:%s\\n' "$$"
-        IFS= read -r hold < "$1"
+        wait "$child"
+        child=
         exit 1
         """
-        let request = CommandRequest(executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script, "owned-command", barrier.path],
+        let request = CommandRequest(executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script, "owned-command", barrier.path, childPIDFile.path],
                                      timeout: 10, displayName: "owned cancellation test", terminationGracePeriod: 3)
         let cancellation = CommandCancellation()
         let (lines, delivered) = AsyncStream<String>.makeStream()
         let ended = LockedValue(false)
+        let fixtureErrors = LockedValue(Data())
         let task = Task<Void, Error> {
             defer { ended.withLock { $0 = true }; delivered.finish() }
             var buffered = ""
@@ -122,6 +148,8 @@ struct CommandRunnerTests {
                         delivered.yield(String(buffered[..<newline]))
                         buffered.removeSubrange(...newline)
                     }
+                } else if case .standardError(let data) = event {
+                    fixtureErrors.withLock { $0.append(data) }
                 }
             }
         }
@@ -133,7 +161,9 @@ struct CommandRunnerTests {
         var iterator = lines.makeAsyncIterator()
         let ready = try #require(await iterator.next())
         let pid = try #require(Int32(ready.replacingOccurrences(of: "ready:", with: "")))
+        let childPID = try #require(Int32(String(contentsOf: childPIDFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
         #expect(ready.hasPrefix("ready:") && pid > 0)
+        #expect(childPID > 0 && kill(childPID, 0) == 0)
         cancellation.cancel()
         #expect(await iterator.next() == "cancel received")
         #expect(!ended.current)
@@ -149,7 +179,13 @@ struct CommandRunnerTests {
             #expect(error.kind == .cancelled)
         }
         #expect(ended.current)
+        let fixtureErrorText = String(decoding: fixtureErrors.current, as: UTF8.self)
+        let expectedTerminationNotice = #"\Aowned-command: line [0-9]+: +\#(childPID) Terminated: 15 +sleep 30\n\z"#
+        let fixtureCleanupSucceeded = fixtureErrorText.isEmpty
+            || fixtureErrorText.range(of: expectedTerminationNotice, options: .regularExpression) != nil
+        #expect(fixtureCleanupSucceeded)
         #expect(kill(pid, 0) == -1 && errno == ESRCH)
+        #expect(kill(childPID, 0) == -1 && errno == ESRCH)
     }
 
     @Test func anOwnedCommandCancelledBeforeLaunchNeverStarts() async throws {

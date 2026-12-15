@@ -3,22 +3,56 @@ import Testing
 import ToolkitCore
 import ToolkitFeatures
 
-/// Observes completed real DVT commands without changing their requests, results, or errors.
+/// Adds a test-only recording-start notification while preserving command results and deadlines.
 struct DVTDiagnosticRunner: CommandRunning {
     let runner: ProcessCommandRunner
+    let fixtureTraffic: DVTFixtureTraffic
 
     func run(_ request: CommandRequest) async throws -> CommandResult {
         let phase = DVTDiagnosticPhase(request)
         do {
-            let result = try await runner.run(request)
+            let recordingStart = phase == .record ? try DVTRecordingStart() : nil
+            defer {
+                if let recordingStart {
+                    let received = recordingStart.received
+                    let status = recordingStart.cancel()
+                    print("[dvt diagnostic] phase=record started=\(received) notification_cancel_status=\(status)")
+                    #expect(status == 0, "DVT recording-start notification cleanup failed")
+                }
+            }
+            var observedRequest = request
+            if let recordingStart {
+                observedRequest.arguments += ["--notify-tracing-started", recordingStart.name]
+            }
+            let result: CommandResult
+            do {
+                result = try await runner.run(observedRequest)
+            } catch {
+                if phase == .record {
+                    do { try await fixtureTraffic.stop() }
+                    catch { Issue.record(error) }
+                }
+                throw error
+            }
+            let readyWithIssues = result.exitCode == 2 && result.standardErrorText.localizedCaseInsensitiveContains("trace is still ready")
+            if phase == .record {
+                if result.succeeded || readyWithIssues {
+                    try await fixtureTraffic.stop()
+                } else {
+                    do { try await fixtureTraffic.stop() }
+                    catch { Issue.record(error) }
+                }
+            }
             let termination: String
             switch result.termination {
             case .exited(let code): termination = "exit_\(code)"
             case .signaled(let signal): termination = "signal_\(signal)"
             }
-            let readyWithIssues = result.exitCode == 2 && result.standardErrorText.localizedCaseInsensitiveContains("trace is still ready")
             print("[dvt diagnostic] phase=\(phase.rawValue) termination=\(termination) stdout_bytes=\(result.standardOutput.count) stderr_bytes=\(result.standardError.count) stdout_truncated=\(result.standardOutputTruncated) stderr_truncated=\(result.standardErrorTruncated) ready_with_issues=\(readyWithIssues)")
             if phase == .record {
+                if result.succeeded || readyWithIssues {
+                    #expect(recordingStart?.received == true, "DVT recording completed without its start notification")
+                }
                 let present = dvtDiagnosticOutput(request).map { FileManager.default.fileExists(atPath: $0.path) }
                 let value = present.map { String($0) } ?? "unknown"
                 print("[dvt diagnostic] phase=record trace_present=\(value)")

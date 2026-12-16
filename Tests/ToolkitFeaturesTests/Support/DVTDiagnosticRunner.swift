@@ -3,13 +3,22 @@ import Testing
 import ToolkitCore
 import ToolkitFeatures
 
-/// Adds a test-only recording-start notification while preserving command results and deadlines.
+/// Adds test-only recording-start and monotonic phase observations without changing deadlines.
 struct DVTDiagnosticRunner: CommandRunning {
     let runner: ProcessCommandRunner
     let fixtureTraffic: DVTFixtureTraffic
 
     func run(_ request: CommandRequest) async throws -> CommandResult {
+        let timing = CommandExecutionTiming()
         let phase = DVTDiagnosticPhase(request)
+        defer {
+            if phase == .record {
+                for sample in timing.samples {
+                    print("[dvt timing] scope=runner stage=\(sample.phase.rawValue) elapsed_ns=\(sample.elapsedNanoseconds)")
+                }
+                print("[dvt timing] scope=wrapper stage=finished elapsed_ns=\(timing.elapsedNanoseconds)")
+            }
+        }
         do {
             let recordingStart = phase == .record ? try DVTRecordingStart() : nil
             defer {
@@ -24,12 +33,21 @@ struct DVTDiagnosticRunner: CommandRunning {
             if let recordingStart {
                 observedRequest.arguments += ["--notify-tracing-started", recordingStart.name]
             }
+            if phase == .record {
+                print("[dvt timing] scope=wrapper stage=prepared elapsed_ns=\(timing.elapsedNanoseconds)")
+            }
             let result: CommandResult
             do {
-                result = try await runner.run(observedRequest)
+                if phase == .record {
+                    result = try await runner.run(observedRequest, timing: timing)
+                    print("[dvt timing] scope=wrapper stage=runner_returned elapsed_ns=\(timing.elapsedNanoseconds)")
+                } else {
+                    result = try await runner.run(observedRequest)
+                }
             } catch {
                 if phase == .record {
-                    do { try await fixtureTraffic.stop() }
+                    print("[dvt timing] scope=wrapper stage=runner_threw elapsed_ns=\(timing.elapsedNanoseconds)")
+                    do { try await stopFixtureTraffic(timing: timing) }
                     catch { Issue.record(error) }
                 }
                 throw error
@@ -37,9 +55,9 @@ struct DVTDiagnosticRunner: CommandRunning {
             let readyWithIssues = result.exitCode == 2 && result.standardErrorText.localizedCaseInsensitiveContains("trace is still ready")
             if phase == .record {
                 if result.succeeded || readyWithIssues {
-                    try await fixtureTraffic.stop()
+                    try await stopFixtureTraffic(timing: timing)
                 } else {
-                    do { try await fixtureTraffic.stop() }
+                    do { try await stopFixtureTraffic(timing: timing) }
                     catch { Issue.record(error) }
                 }
             }
@@ -67,6 +85,14 @@ struct DVTDiagnosticRunner: CommandRunning {
             print("[dvt diagnostic] phase=\(phase.rawValue) thrown_kind=\(kind)")
             throw error
         }
+    }
+
+    private func stopFixtureTraffic(timing: CommandExecutionTiming) async throws {
+        print("[dvt timing] scope=wrapper stage=producer_stop_entered elapsed_ns=\(timing.elapsedNanoseconds)")
+        defer {
+            print("[dvt timing] scope=wrapper stage=producer_stop_returned elapsed_ns=\(timing.elapsedNanoseconds)")
+        }
+        try await fixtureTraffic.stop()
     }
 
     func stream(_ request: CommandRequest) -> AsyncThrowingStream<CommandStreamEvent, Error> {

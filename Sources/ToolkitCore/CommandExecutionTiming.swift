@@ -8,7 +8,7 @@ package struct CommandExecutionTiming: Sendable {
         case runnerEntered, executionAllocated
         case validationStarted, validationCompleted, validationFailed
         case processConfigured, launchStarted, launchReturned, launchFailed
-        case deadlineScheduled, deadlineFired, cancellationRequested
+        case deadlineScheduled, deadlineCallbackEntered, deadlineLockAcquired, deadlineFired, cancellationRequested
         case terminationRequested, terminationSignalReturned, forceTerminationRequested
         case processTerminated, stdoutClosed, stderrClosed, outputDrainDeadlineFired
         case resultReady, resultPublished
@@ -36,7 +36,10 @@ package struct CommandExecutionTiming: Sendable {
         DispatchTime.now().uptimeNanoseconds - origin
     }
 
-    package var samples: [Sample] { state.current.samples }
+    /// Accepted deadline observations can be committed after another callback's later stamp.
+    package var samples: [Sample] {
+        state.current.samples.sorted { $0.elapsedNanoseconds < $1.elapsedNanoseconds }
+    }
 
     func begin() throws {
         try state.withLock { value in
@@ -54,6 +57,21 @@ package struct CommandExecutionTiming: Sendable {
         state.withLock { value in
             guard !value.samples.contains(where: { $0.phase == phase }) else { return }
             value.samples.append(Sample(phase: phase, elapsedNanoseconds: elapsedNanoseconds))
+        }
+    }
+
+    /// Called only for an effective timeout while the execution lock is held. Capture entry
+    /// and acquisition before this call; the final stamp also includes waiting for this recorder.
+    func recordDeadline(callbackEnteredAt: DispatchTime, lockAcquiredAt: DispatchTime) {
+        state.withLock { value in
+            let samples = [
+                Sample(phase: .deadlineCallbackEntered, elapsedNanoseconds: callbackEnteredAt.uptimeNanoseconds - origin),
+                Sample(phase: .deadlineLockAcquired, elapsedNanoseconds: lockAcquiredAt.uptimeNanoseconds - origin),
+                Sample(phase: .deadlineFired, elapsedNanoseconds: elapsedNanoseconds),
+            ]
+            for sample in samples where !value.samples.contains(where: { $0.phase == sample.phase }) {
+                value.samples.append(sample)
+            }
         }
     }
 }

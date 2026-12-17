@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import Testing
 @testable import ToolkitCore
@@ -17,7 +18,7 @@ struct CommandExecutionTimingTests {
         try expectOrdered([.processTerminated, .resultReady, .resultPublished], in: samples)
         #expect(samples.contains { $0.phase == .stdoutClosed })
         #expect(samples.contains { $0.phase == .stderrClosed })
-        #expect(!samples.contains { $0.phase == .deadlineFired })
+        #expect(!samples.contains { $0.phase == .deadlineCallbackEntered || $0.phase == .deadlineLockAcquired || $0.phase == .deadlineFired })
         #expect(!String(describing: samples).contains(marker))
         expectBoundedMonotonic(samples)
     }
@@ -33,7 +34,8 @@ struct CommandExecutionTimingTests {
             #expect(error.kind == .timedOut)
         }
         let samples = timing.samples
-        try expectOrdered([.deadlineScheduled, .deadlineFired, .terminationRequested, .processTerminated,
+        try expectOrdered([.deadlineScheduled, .deadlineCallbackEntered, .deadlineLockAcquired, .deadlineFired,
+                           .terminationRequested, .processTerminated,
                            .resultReady, .resultPublished], in: samples)
         // Exit/output callbacks can publish while the timeout callback is still returning
         // from terminate(). The runner deliberately does not join that callback.
@@ -41,8 +43,8 @@ struct CommandExecutionTimingTests {
             try expectOrdered([.terminationRequested, .terminationSignalReturned], in: samples)
         }
         let launched = try #require(samples.first { $0.phase == .launchReturned })
-        let fired = try #require(samples.first { $0.phase == .deadlineFired })
-        #expect(fired.elapsedNanoseconds - launched.elapsedNanoseconds >= 190_000_000)
+        let entered = try #require(samples.first { $0.phase == .deadlineCallbackEntered })
+        #expect(entered.elapsedNanoseconds - launched.elapsedNanoseconds >= 190_000_000)
         #expect(timing.elapsedNanoseconds < 10_000_000_000)
         expectBoundedMonotonic(samples)
     }
@@ -99,6 +101,25 @@ struct CommandExecutionTimingTests {
         #expect(first.samples == before)
         expectBoundedMonotonic(first.samples)
         expectBoundedMonotonic(second.samples)
+    }
+
+    @Test func acceptedDeadlinePreservesCapturedTimesAndChronologicalSnapshots() throws {
+        let timing = CommandExecutionTiming()
+        try timing.begin()
+        let entered = DispatchTime.now()
+        // Another callback can publish a later stamp before the timeout acquires its lock.
+        timing.record(.processConfigured)
+        let acquired = DispatchTime.now()
+        timing.recordDeadline(callbackEnteredAt: entered, lockAcquiredAt: acquired)
+        let samples = timing.samples
+        try expectOrdered([.runnerEntered, .deadlineCallbackEntered, .processConfigured,
+                           .deadlineLockAcquired, .deadlineFired], in: samples)
+        let entry = try #require(samples.first { $0.phase == .deadlineCallbackEntered })
+        let lock = try #require(samples.first { $0.phase == .deadlineLockAcquired })
+        #expect(lock.elapsedNanoseconds - entry.elapsedNanoseconds == acquired.uptimeNanoseconds - entered.uptimeNanoseconds)
+        timing.recordDeadline(callbackEnteredAt: DispatchTime.now(), lockAcquiredAt: DispatchTime.now())
+        #expect(timing.samples == samples)
+        expectBoundedMonotonic(samples)
     }
 
     private func expectOrdered(_ phases: [CommandExecutionTiming.Phase], in samples: [CommandExecutionTiming.Sample]) throws {

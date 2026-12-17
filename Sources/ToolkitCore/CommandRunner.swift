@@ -402,11 +402,13 @@ private final class ProcessExecution: @unchecked Sendable {
     }
 
     private func timeoutFired() {
+        let callbackEnteredAt = DispatchTime.now()
         lock.lock()
+        let lockAcquiredAt = DispatchTime.now()
         let alreadyDone = finished || terminationStatus != nil
         if !alreadyDone {
             timedOut = true
-            timing?.record(.deadlineFired)
+            timing?.recordDeadline(callbackEnteredAt: callbackEnteredAt, lockAcquiredAt: lockAcquiredAt)
         }
         lock.unlock()
         guard !alreadyDone else { return }

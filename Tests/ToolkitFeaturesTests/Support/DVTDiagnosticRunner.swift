@@ -98,6 +98,12 @@ struct DVTDiagnosticRunner: CommandRunning {
     func stream(_ request: CommandRequest) -> AsyncThrowingStream<CommandStreamEvent, Error> {
         runner.stream(request)
     }
+
+    /// Reuses the bounded structural/privacy inspection for strict TOC acceptance.
+    static func contentsStartDateVerified(_ request: CommandRequest) -> Bool {
+        let inspection = DVTXMLInspection.readOutput(of: request, maximumBytes: 16 * 1024 * 1024)
+        return inspection.status == .parsed && inspection.startDateParsed == true
+    }
 }
 
 private enum DVTDiagnosticPhase: String {

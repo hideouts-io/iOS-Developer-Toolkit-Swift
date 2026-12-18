@@ -120,6 +120,46 @@ jobs:
           IDT_SIMULATOR_TESTS: "1"
         run: swift test --filter RealSimulator
 
+  dvt-xcode27:
+    name: Strict DVT capture (Xcode 27.2)
+    runs-on: xcode-27
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify the selected toolchain and record host metadata
+        run: |
+          set -euo pipefail
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          if [[ "$(xcodebuild -version)" != $'Xcode 27.2\nBuild version 27B52' ]]; then
+            printf 'Expected Xcode 27.2 build 27B52; selected toolchain differs.\n' >&2
+            exit 1
+          fi
+          xcrun xctrace version
+          swift --version
+          sw_vers -productVersion
+          uname -m
+          [[ "$ImageOS" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
+          [[ "$ImageVersion" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
+          printf 'image_os=%s image_version=%s\n' "$ImageOS" "$ImageVersion"
+      - name: Require DVT recording start, export, known content, and cleanup
+        env:
+          IDT_DVT_SIMULATOR_TESTS: "1"
+        run: |
+          set -euo pipefail
+          umask 077
+          set +e
+          swift test -j 2 -Xswiftc -warnings-as-errors --filter DVTStandaloneSimulatorTests > "$RUNNER_TEMP/dvt-validation.log" 2>&1
+          test_status=$?
+          set -e
+          python3 scripts/print-dvt-validation-log.py "$RUNNER_TEMP/dvt-validation.log" "$test_status"
+
   release-build:
     name: Release packaging
     runs-on: macos-26

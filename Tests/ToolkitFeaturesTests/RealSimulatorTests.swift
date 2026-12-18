@@ -75,25 +75,57 @@ struct RealSimulatorTests {
         #expect(metadata.rawBytes > 0, "no log bytes captured (\(lines) lines)")
         #expect(metadata.rawSHA256?.count == 64)
 
-        // DVT logging: a short Instruments Logging recording, exported and parsed.
-        step("dvt logging")
+        // Keep known traffic running before Instruments starts its three-second recording.
+        step("building DVT producer")
+        let producer = try await Self.buildDVTProducer(in: directory)
         let dvtFolder = try SecureFileIO.makeTemporaryDirectory(prefix: "dvt-e2e")
         defer { try? FileManager.default.removeItem(at: dvtFolder) }
         let trace = dvtFolder.appendingPathComponent("logging.trace")
+        let dvtControl = directory.appendingPathComponent("dvt-producer-control")
+        try SecureFileIO.writeNewFile(Data("R".utf8), to: dvtControl, mode: 0o600)
+        let producerRequest = try XcodeTool.simctl.request(
+            ["spawn", target.udid, producer.path],
+            timeout: 660, displayName: "DVT fixture traffic"
+        )
+        let fixtureTraffic = try await DVTFixtureTraffic.start(request: producerRequest, control: dvtControl, runner: ProcessCommandRunner())
+        print("[dvt diagnostic] phase=producer ready=true emitted=\(fixtureTraffic.confirmedEmissions)")
+
+        // DVT logging: a short Instruments Logging recording, exported and parsed.
+        step("dvt logging")
         var dvtLines: [LogLine] = []
+        var parsedDataLines = 0
+        var structuredDataLines = 0
         do {
-            for try await chunk in CollectedLogs.stream(.dvt, target: target, seconds: 3, artifact: trace, runner: ProcessCommandRunner()) { dvtLines += chunk.lines }
-            let recorded = dvtLines.filter { $0.level != "note" }
-            print("[simulator e2e] DVT logging: \(recorded.count) lines")
-            #expect(FileManager.default.fileExists(atPath: trace.path))
-            #expect(recorded.count > 10, "no os_log lines were read from the recording")
-            #expect(recorded.contains { $0.timestamp != nil && $0.process != nil && $0.subsystem != nil })
-        } catch let error as ToolkitError where error.kind == .timedOut {
-            // On a heavily loaded runner (a simulator that took minutes to boot) Instruments can
-            // take longer than the app allows; the app then reports a timeout, which is what it
-            // should do. Any other failure still fails the test.
-            print("[simulator e2e] DVT logging: xctrace did not finish in time on this machine (\(error.message)); not verified in this run")
+            do {
+                for try await chunk in CollectedLogs.stream(.dvt, target: target, seconds: 3, artifact: trace, runner: DVTDiagnosticRunner(runner: ProcessCommandRunner(), fixtureTraffic: fixtureTraffic)) {
+                    if !chunk.spoolBytes.isEmpty {
+                        parsedDataLines += chunk.lines.count
+                        structuredDataLines += chunk.lines.filter { $0.timestamp != nil && $0.process != nil && $0.subsystem != nil }.count
+                    }
+                    dvtLines += chunk.lines
+                }
+                print("[dvt diagnostic] phase=consumer parsed_data_lines=\(parsedDataLines) structured_data_lines=\(structuredDataLines)")
+                let recorded = dvtLines.filter { $0.level != "note" }
+                print("[simulator e2e] DVT logging: \(recorded.count) lines")
+                #expect(FileManager.default.fileExists(atPath: trace.path))
+                #expect(recorded.count > 10, "no os_log lines were read from the recording")
+                #expect(recorded.contains { $0.timestamp != nil && $0.process != nil && $0.subsystem != nil })
+                let knownTraffic = recorded.filter { $0.subsystem == DVTFixtureProgram.subsystem && $0.message.hasPrefix(DVTFixtureProgram.messagePrefix) }
+                print("[dvt diagnostic] phase=consumer fixture_lines=\(knownTraffic.count)")
+                #expect(knownTraffic.count > 10, "the recording did not contain the known producer traffic")
+                #expect(knownTraffic.contains { $0.timestamp != nil && $0.process != nil && $0.subsystem != nil })
+            } catch let error as ToolkitError where error.kind == .timedOut {
+                // On a heavily loaded runner (a simulator that took minutes to boot) Instruments can
+                // take longer than the app allows; the app then reports a timeout, which is what it
+                // should do. Any other failure still fails the test.
+                print("[simulator e2e] DVT logging: xctrace did not finish in time on this machine (\(error.message)); not verified in this run")
+            }
+        } catch {
+            do { try await fixtureTraffic.stop() }
+            catch { Issue.record(error) }
+            throw error
         }
+        try await fixtureTraffic.stop()
 
         let executor = ActionExecutor()
         let openURL = try await executor.execute(try #require(ActionCatalog.descriptor("open-url")), target: target, values: ["url": "https://example.com"])
@@ -126,6 +158,30 @@ struct RealSimulatorTests {
 
     static let fixtureBundleID = "io.hideouts.idt.simulator-fixture"
 
+    static var simulatorTriple: String {
+        #if arch(arm64)
+        return "arm64-apple-ios17.0-simulator"
+        #else
+        return "x86_64-apple-ios17.0-simulator"
+        #endif
+    }
+
+    /// Compiles the controlled log producer without installing or launching an app.
+    static func buildDVTProducer(in directory: URL) async throws -> URL {
+        let runner = ProcessCommandRunner()
+        let source = directory.appendingPathComponent("dvt-producer.swift")
+        let executable = directory.appendingPathComponent("DVTProducer")
+        try SecureFileIO.writeNewFile(Data(DVTFixtureProgram.source.utf8), to: source, mode: 0o600)
+        let compile = try await runner.run(CommandRequest(
+            executable: try AppleTool.xcrun.locate(),
+            arguments: ["--sdk", "iphonesimulator", "swiftc", "-swift-version", "6", "-warnings-as-errors",
+                        "-target", simulatorTriple, "-o", executable.path, source.path],
+            timeout: 300, displayName: "DVT producer compile"
+        ))
+        try #require(compile.succeeded, "The simulator DVT producer did not compile")
+        return executable
+    }
+
     /// Compiles a minimal iOS-simulator app with Xcode's swiftc and signs it ad hoc.
     static func buildFixtureApp(in directory: URL) async throws -> URL {
         let runner = ProcessCommandRunner()
@@ -133,12 +189,8 @@ struct RealSimulatorTests {
         try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
         let source = directory.appendingPathComponent("main.swift")
         try Data("import Foundation\nwhile true { sleep(1) }\n".utf8).write(to: source)
-        #if arch(arm64)
-        let triple = "arm64-apple-ios17.0-simulator"
-        #else
-        let triple = "x86_64-apple-ios17.0-simulator"
-        #endif
-        let compile = try await runner.run(CommandRequest(executable: try AppleTool.xcrun.locate(), arguments: ["--sdk", "iphonesimulator", "swiftc", "-target", triple, "-o", app.appendingPathComponent("Fixture").path, source.path], timeout: 300))
+        let triple = simulatorTriple
+        let compile = try await runner.run(CommandRequest(executable: try AppleTool.xcrun.locate(), arguments: ["--sdk", "iphonesimulator", "swiftc", "-swift-version", "6", "-warnings-as-errors", "-target", triple, "-o", app.appendingPathComponent("Fixture").path, source.path], timeout: 300))
         try #require(compile.succeeded, "swiftc failed: \(compile.standardErrorText)")
         let info: PlistValue = [
             "CFBundleIdentifier": .string(fixtureBundleID), "CFBundleExecutable": "Fixture", "CFBundleName": "Fixture",

@@ -91,27 +91,63 @@ struct CommandRunnerTests {
         #expect(Date().timeIntervalSince(start) < 8)
     }
 
+    // Acknowledge reset signal handling before any fallible parent setup can cancel the child.
+    private static let ownedCancellationScript = """
+        child=
+        trap '
+            result=$?
+            trap - EXIT TERM
+            if [ -n "$child" ]; then
+                if kill -TERM "$child"; then
+                    wait "$child"; child_status=$?
+                    child=
+                    if [ "$child_status" -ne 143 ]; then
+                        printf "owned child wait failed\\n" >&2
+                        [ "$result" -ne 0 ] || result=6
+                    fi
+                else
+                    wait "$child"; child_status=$?
+                    child=
+                    printf "owned child termination failed\\n" >&2
+                    [ "$result" -ne 0 ] || result=7
+                fi
+            fi
+            exit "$result"
+        ' EXIT
+        trap 'printf "cancel received\\n"; IFS= read -r release < "$1" || exit 2; printf "after release\\n"; exit 0' TERM
+        (
+            trap - EXIT TERM
+            printf 'armed\\n' > "$3" || exit 4
+            exec /bin/sleep 30
+        ) & child=$!
+        IFS= read -r child_ready < "$3" || exit 4
+        [ "$child_ready" = armed ] || exit 4
+        printf '%s\\n' "$child" > "$2" || exit 5
+        printf 'ready:%s\\n' "$$"
+        wait "$child"
+        child=
+        exit 1
+        """
+
     @Test(.timeLimit(.minutes(1))) func ownedCancellationWaitsForChildExitAndDrainsOutput() async throws {
         let directory = try SecureFileIO.makeTemporaryDirectory(prefix: "owned-command")
         defer { try? FileManager.default.removeItem(at: directory) }
         let barrier = directory.appendingPathComponent("exit-barrier")
+        let childPIDFile = directory.appendingPathComponent("child-pid")
+        let childReady = directory.appendingPathComponent("child-ready")
         try #require(mkfifo(barrier.path, 0o600) == 0)
+        try #require(mkfifo(childReady.path, 0o600) == 0)
         let descriptor = open(barrier.path, O_RDWR | O_NONBLOCK)
         try #require(descriptor >= 0)
         defer { close(descriptor) }
         // The child acknowledges SIGTERM but waits for a test-controlled release before exit.
         // A FIFO makes each assertion depend on a real process state rather than a delay.
-        let script = """
-        trap 'printf "cancel received\\n"; IFS= read -r release < "$1"; printf "after release\\n"; exit 0' TERM
-        printf 'ready:%s\\n' "$$"
-        IFS= read -r hold < "$1"
-        exit 1
-        """
-        let request = CommandRequest(executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script, "owned-command", barrier.path],
+        let request = CommandRequest(executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", Self.ownedCancellationScript, "owned-command", barrier.path, childPIDFile.path, childReady.path],
                                      timeout: 10, displayName: "owned cancellation test", terminationGracePeriod: 3)
         let cancellation = CommandCancellation()
         let (lines, delivered) = AsyncStream<String>.makeStream()
         let ended = LockedValue(false)
+        let fixtureErrors = LockedValue(Data())
         let task = Task<Void, Error> {
             defer { ended.withLock { $0 = true }; delivered.finish() }
             var buffered = ""
@@ -122,6 +158,8 @@ struct CommandRunnerTests {
                         delivered.yield(String(buffered[..<newline]))
                         buffered.removeSubrange(...newline)
                     }
+                } else if case .standardError(let data) = event {
+                    fixtureErrors.withLock { $0.append(data) }
                 }
             }
         }
@@ -133,7 +171,9 @@ struct CommandRunnerTests {
         var iterator = lines.makeAsyncIterator()
         let ready = try #require(await iterator.next())
         let pid = try #require(Int32(ready.replacingOccurrences(of: "ready:", with: "")))
+        let childPID = try #require(Int32(String(contentsOf: childPIDFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
         #expect(ready.hasPrefix("ready:") && pid > 0)
+        #expect(childPID > 0 && kill(childPID, 0) == 0)
         cancellation.cancel()
         #expect(await iterator.next() == "cancel received")
         #expect(!ended.current)
@@ -149,7 +189,35 @@ struct CommandRunnerTests {
             #expect(error.kind == .cancelled)
         }
         #expect(ended.current)
+        let fixtureErrorText = String(decoding: fixtureErrors.current, as: UTF8.self)
+        let ownedJob = #"( trap - EXIT TERM; printf 'armed\n' > "$3" || exit 4; exec /bin/sleep 30 )"#
+        let expectedTerminationNotice = #"\Aowned-command: line [0-9]+: +\#(childPID) Terminated: 15 +"#
+            + NSRegularExpression.escapedPattern(for: ownedJob) + #"\n\z"#
+        let fixtureCleanupSucceeded = fixtureErrorText.isEmpty
+            || fixtureErrorText.range(of: expectedTerminationNotice, options: .regularExpression) != nil
+        #expect(fixtureCleanupSucceeded)
         #expect(kill(pid, 0) == -1 && errno == ESRCH)
+        #expect(kill(childPID, 0) == -1 && errno == ESRCH)
+    }
+
+    @Test func ownedCancellationFixturePreservesSetupFailure() async throws {
+        let directory = try SecureFileIO.makeTemporaryDirectory(prefix: "owned-command-setup")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let barrier = directory.appendingPathComponent("exit-barrier")
+        try Data("release\n".utf8).write(to: barrier)
+        let childReady = directory.appendingPathComponent("child-ready")
+        try #require(mkfifo(childReady.path, 0o600) == 0)
+        let invalidPIDOutput = directory.appendingPathComponent("pid-output-directory")
+        try FileManager.default.createDirectory(at: invalidPIDOutput, withIntermediateDirectories: false)
+        let request = CommandRequest(executable: URL(fileURLWithPath: "/bin/sh"),
+                                     arguments: ["-c", Self.ownedCancellationScript, "owned-command", barrier.path, invalidPIDOutput.path, childReady.path],
+                                     timeout: 10, displayName: "owned setup failure test", terminationGracePeriod: 3)
+        let result = try await runner.run(request)
+        #expect(result.exitCode == 5)
+        #expect(result.standardOutput.isEmpty)
+        #expect(result.standardErrorText.contains("Is a directory"))
+        #expect(!result.standardErrorText.contains("owned child wait failed"))
+        #expect(!result.standardErrorText.contains("owned child termination failed"))
     }
 
     @Test func anOwnedCommandCancelledBeforeLaunchNeverStarts() async throws {

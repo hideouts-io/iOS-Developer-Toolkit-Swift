@@ -19,13 +19,13 @@ def public_lines(lines: list[str]) -> list[str]:
         "prepared", "runner_returned", "runner_threw", "producer_stop_entered", "producer_stop_returned", "finished",
     ))
     patterns: tuple[re.Pattern[str], ...] = tuple(re.compile(pattern) for pattern in (
-        rf"\[dvt timing\] scope=(runner|wrapper) stage=({stages}) elapsed_ns=[0-9]{{1,20}}",
+        rf"\[dvt timing\] scope=(runner|wrapper|compile_runner|compile_wrapper) stage=({stages}) elapsed_ns=[0-9]{{1,20}}",
         r"\[dvt diagnostic\] phase=producer (ready=true|finished=true) emitted=[0-9]{1,9}( stderr_bytes=[0-9]{1,9})?",
         r"\[dvt diagnostic\] phase=record started=(true|false) notification_cancel_status=[0-9]{1,10}",
         r"\[dvt diagnostic\] phase=(record|contents|export) termination=(exit|signal)_-?[0-9]{1,3} stdout_bytes=[0-9]{1,9} stderr_bytes=[0-9]{1,9} stdout_truncated=(true|false) stderr_truncated=(true|false) ready_with_issues=(true|false)",
         r"\[dvt diagnostic\] phase=record trace_present=(true|false|unknown)",
         r"\[dvt diagnostic\] phase=(record|contents|export) thrown_kind=(timedOut|cancelled|toolMissing|commandFailed|permissionDenied|internalInconsistency|other)",
-        r"\[dvt validation\] phase=(metadata|boot|producer|capture|cleanup) (started|completed|failed)",
+        r"\[dvt validation\] phase=(metadata|compile|boot|producer|capture|cleanup) (started|completed|failed)",
         r"\[dvt validation\] failure_kind=(deviceNotFound|deviceDisconnected|notPaired|toolMissing|timedOut|cancelled|commandFailed|fileSystem|invalidInput|internalInconsistency|other)",
         r"\[dvt validation\] runtime_version=[0-9.]{1,24} runtime_build=[A-Za-z0-9]{1,24}",
         r"\[dvt validation\] toc_verified=true export_verified=true",

@@ -21,6 +21,7 @@ struct DVTStandaloneSimulatorTests {
         var directory: URL?
         var traffic: DVTFixtureTraffic?
         var producerStartAttempted = false
+        var bootAttempted = false
         var failure: (any Error)?
         var dataRows = 0
         var knownRows = 0
@@ -34,15 +35,19 @@ struct DVTStandaloneSimulatorTests {
             try #require(validVersion && validBuild && runtime.isAvailable, "Runtime metadata is invalid")
             print("[dvt validation] runtime_version=\(version) runtime_build=\(build)")
             print("[dvt validation] phase=metadata completed")
+            phase = "compile"
+            print("[dvt validation] phase=compile started")
+            let work = try SecureFileIO.makeTemporaryDirectory(prefix: "dvt-standalone")
+            directory = work
+            let producer = try await RealSimulatorTests.buildDVTProducer(in: work)
+            print("[dvt validation] phase=compile completed")
             phase = "boot"
             print("[dvt validation] phase=boot started")
+            bootAttempted = true
             try await client.boot(target)
             print("[dvt validation] phase=boot completed")
             phase = "producer"
             print("[dvt validation] phase=producer started")
-            let work = try SecureFileIO.makeTemporaryDirectory(prefix: "dvt-standalone")
-            directory = work
-            let producer = try await RealSimulatorTests.buildDVTProducer(in: work)
             let control = work.appendingPathComponent("producer-control")
             try SecureFileIO.writeNewFile(Data("R".utf8), to: control, mode: 0o600)
             let request = try XcodeTool.simctl.request(["spawn", target.udid, producer.path], timeout: 660, displayName: "DVT fixture traffic")
@@ -78,7 +83,7 @@ struct DVTStandaloneSimulatorTests {
             do { try await traffic.stop(); producerStopped = true }
             catch { cleanupCompleted = false; failure = Self.retain(error, primary: failure) }
         }
-        if !wasBooted {
+        if bootAttempted && !wasBooted {
             do { try await client.shutdown(target) }
             catch { cleanupCompleted = false; failure = Self.retain(error, primary: failure) }
         }

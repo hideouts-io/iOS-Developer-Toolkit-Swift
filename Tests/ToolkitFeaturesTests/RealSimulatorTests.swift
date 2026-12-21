@@ -172,12 +172,20 @@ struct RealSimulatorTests {
         let source = directory.appendingPathComponent("dvt-producer.swift")
         let executable = directory.appendingPathComponent("DVTProducer")
         try SecureFileIO.writeNewFile(Data(DVTFixtureProgram.source.utf8), to: source, mode: 0o600)
-        let compile = try await runner.run(CommandRequest(
+        let request = CommandRequest(
             executable: try AppleTool.xcrun.locate(),
             arguments: ["--sdk", "iphonesimulator", "swiftc", "-swift-version", "6", "-warnings-as-errors",
                         "-target", simulatorTriple, "-o", executable.path, source.path],
             timeout: 300, displayName: "DVT producer compile"
-        ))
+        )
+        let timing = CommandExecutionTiming()
+        defer {
+            for sample in timing.samples {
+                print("[dvt timing] scope=compile_runner stage=\(sample.phase.rawValue) elapsed_ns=\(sample.elapsedNanoseconds)")
+            }
+            print("[dvt timing] scope=compile_wrapper stage=finished elapsed_ns=\(timing.elapsedNanoseconds)")
+        }
+        let compile = try await runner.run(request, timing: timing)
         try #require(compile.succeeded, "The simulator DVT producer did not compile")
         return executable
     }

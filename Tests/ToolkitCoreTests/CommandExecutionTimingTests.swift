@@ -49,6 +49,66 @@ struct CommandExecutionTimingTests {
         expectBoundedMonotonic(samples)
     }
 
+    @Test func observesOwnedStreamOutputAndNormalExit() async throws {
+        let timing = CommandExecutionTiming()
+        let cancellation = CommandCancellation()
+        let marker = "private-owned-value-\(UUID().uuidString)"
+        let request = CommandRequest(executable: URL(fileURLWithPath: "/bin/echo"), arguments: [marker], timeout: 5)
+        var output = Data()
+        var final: CommandResult?
+        let events = try ProcessCommandRunner().stream(request, cancellation: cancellation, timing: timing)
+        for try await event in events {
+            switch event {
+            case .standardOutput(let data): output.append(data)
+            case .standardError: Issue.record("The owned echo command produced unexpected standard error.")
+            case .finished(let result): final = result
+            }
+        }
+        let result = try #require(final)
+        #expect(result.succeeded)
+        #expect(output == Data((marker + "\n").utf8))
+        #expect(result.standardOutput == output)
+        let samples = timing.samples
+        try expectOrdered([.runnerEntered, .executionAllocated, .validationStarted, .validationCompleted,
+                           .processConfigured, .launchStarted, .launchReturned, .deadlineScheduled], in: samples)
+        try expectOrdered([.processTerminated, .resultReady, .resultPublished], in: samples)
+        try expectOrdered([.stdoutClosed, .resultReady], in: samples)
+        try expectOrdered([.stderrClosed, .resultReady], in: samples)
+        #expect(!samples.contains { $0.phase == .cancellationRequested || $0.phase == .deadlineFired })
+        #expect(!String(describing: samples).contains(marker))
+        do {
+            _ = try ProcessCommandRunner().stream(request, cancellation: CommandCancellation(), timing: timing)
+            Issue.record("Expected reused owned-stream observation rejection")
+        } catch let error as ToolkitError {
+            #expect(error.kind == .internalInconsistency)
+        }
+        #expect(timing.samples == samples)
+        expectBoundedMonotonic(samples)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func observesOwnedCancellationOnlyAfterExitAndOutputDrain() async throws {
+        let timing = CommandExecutionTiming()
+        let cancellation = CommandCancellation()
+        let request = CommandRequest(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"],
+                                     timeout: 5, terminationGracePeriod: 1)
+        let events = try ProcessCommandRunner().stream(request, cancellation: cancellation, timing: timing)
+        // Stream construction returns after synchronous launch. Keep consuming after cancellation.
+        cancellation.cancel()
+        do {
+            for try await _ in events {}
+            Issue.record("Expected owned-command cancellation")
+        } catch let error as ToolkitError {
+            #expect(error.kind == .cancelled)
+        }
+        let samples = timing.samples
+        try expectOrdered([.launchReturned, .deadlineScheduled, .cancellationRequested, .terminationRequested,
+                           .processTerminated, .resultReady, .resultPublished], in: samples)
+        try expectOrdered([.stdoutClosed, .resultReady], in: samples)
+        try expectOrdered([.stderrClosed, .resultReady], in: samples)
+        #expect(!samples.contains { $0.phase == .deadlineFired || $0.phase == .outputDrainDeadlineFired })
+        expectBoundedMonotonic(samples)
+    }
+
     @Test func recordsValidationAndLaunchFailuresSeparately() async throws {
         let missing = CommandExecutionTiming()
         let unavailable = CommandRequest(executable: URL(fileURLWithPath: "/missing-\(UUID().uuidString)"), arguments: [])

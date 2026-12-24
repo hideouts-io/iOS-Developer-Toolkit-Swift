@@ -12,6 +12,7 @@ struct DVTFixtureTraffic: Sendable {
     private let state: LockedValue<DVTFixtureTrafficState>
     private let completion: AsyncStream<Void>
     private let task: Task<Void, Never>
+    private let observation: DVTFixtureObservation
 
     var isRunning: Bool {
         let value = state.current
@@ -22,6 +23,11 @@ struct DVTFixtureTraffic: Sendable {
 
     /// Adds only the owned control path; the supplied command's deadline and other fields remain.
     static func start(request: CommandRequest, control url: URL, runner: ProcessCommandRunner) async throws -> Self {
+        try await start(request: request, control: url, runner: runner, observation: DVTFixtureObservation())
+    }
+
+    static func start(request: CommandRequest, control url: URL, runner: ProcessCommandRunner,
+                      observation: DVTFixtureObservation) async throws -> Self {
         let descriptor = open(url.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else {
             throw DVTFixtureTrafficFailure.fileSystem(phase: "control_open", code: errno).toolkitError
@@ -57,24 +63,27 @@ struct DVTFixtureTraffic: Sendable {
         let (completion, completed) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let task = Task<Void, Never> {
             do {
-                for try await event in runner.stream(command, cancellation: cancellation) {
+                observation.record(.commandEntered)
+                let events = try runner.stream(command, cancellation: cancellation, timing: observation.commandTiming)
+                observation.record(.commandCreated)
+                for try await event in events {
                     do {
                         let announce = try state.withLock { try $0.consume(event) }
                         if announce { ready.yield(()); ready.finish() }
                     } catch {
                         let failure = DVTFixtureTrafficFailure.sanitized(error, phase: "protocol")
-                        state.withLock { $0.record(failure) }
+                        state.withLock { $0.record(failure, origin: .protocol) }
                         ready.finish(throwing: failure)
                         // Keep draining so the owner can request a natural, acknowledged exit.
                     }
                 }
             } catch {
-                state.withLock { $0.record(DVTFixtureTrafficFailure.sanitized(error, phase: "stream")) }
+                state.withLock { $0.record(DVTFixtureTrafficFailure.sanitized(error, phase: "stream"), origin: .stream) }
             }
             let failure = state.withLock { value -> ToolkitError? in
                 value.ended = true
                 if value.failure == nil, !value.stopRequested || !value.naturalExitVerified {
-                    value.record(DVTFixtureTrafficFailure.protocolViolation(event: "unexpected_producer_exit").toolkitError)
+                    value.record(DVTFixtureTrafficFailure.protocolViolation(event: "unexpected_producer_exit").toolkitError, origin: .unexpectedExit)
                 }
                 return value.failure
             }
@@ -83,7 +92,8 @@ struct DVTFixtureTraffic: Sendable {
             completed.yield(())
             completed.finish()
         }
-        let traffic = Self(control: control, cancellation: cancellation, state: state, completion: completion, task: task)
+        let traffic = Self(control: control, cancellation: cancellation, state: state, completion: completion, task: task, observation: observation)
+        observation.record(.readyWaitEntered)
         do {
             try await withTimeout(60, operation: "DVT fixture readiness") {
                 var iterator = readiness.makeAsyncIterator()
@@ -91,12 +101,16 @@ struct DVTFixtureTraffic: Sendable {
                     throw DVTFixtureTrafficFailure.protocolViolation(event: "readiness_missing")
                 }
             }
+            observation.record(.readyWaitReturned)
             guard traffic.isRunning else {
                 throw state.current.failure ?? DVTFixtureTrafficFailure.protocolViolation(event: "producer_already_ended").toolkitError
             }
             return traffic
         } catch {
-            let primary = state.current.failure ?? DVTFixtureTrafficFailure.sanitized(error, phase: "readiness")
+            let failed = state.current
+            let primary = failed.failure ?? DVTFixtureTrafficFailure.sanitized(error, phase: "readiness")
+            observation.readinessFailed(DVTFixtureTrafficFailure.sanitized(error, phase: "readiness"))
+            observation.publish(.startup, producer: failed.diagnosticSnapshot)
             do { try await traffic.stop() }
             catch {
                 let cleanup = (error as? ToolkitError) ?? DVTFixtureTrafficFailure.sanitized(error, phase: "startup_cleanup")
@@ -123,31 +137,48 @@ struct DVTFixtureTraffic: Sendable {
                                recovery: nil, technicalDetail: "fixture_phase=stop event=concurrent_stop")
         case .first: break
         }
+        observation.record(.stopEntered)
+        defer {
+            observation.record(.finished)
+            observation.publish(.stopped, producer: state.current.diagnosticSnapshot)
+        }
         var primary: ToolkitError?
+        var stopPhase = DVTFixtureObservation.StopPhase.controlWrite
         do {
             var byte = UInt8(ascii: "S")
             guard pwrite(control.fileDescriptor, &byte, 1, 0) == 1 else {
                 throw DVTFixtureTrafficFailure.fileSystem(phase: "control_stop", code: errno)
             }
+            observation.record(.controlWritten)
+            stopPhase = .acknowledgement
             try await withTimeout(10, operation: "DVT fixture acknowledged exit") {
                 var iterator = completion.makeAsyncIterator()
                 guard await iterator.next() != nil else {
                     throw DVTFixtureTrafficFailure.protocolViolation(event: "exit_acknowledgement_missing")
                 }
             }
+            observation.record(.acknowledgementReturned)
+            observation.record(.taskJoinEntered)
             await task.value
+            observation.record(.taskJoined)
+            stopPhase = .naturalExit
             let final = state.current
             guard final.naturalExitVerified else {
                 throw final.failure ?? DVTFixtureTrafficFailure.protocolViolation(event: "natural_exit_unverified").toolkitError
             }
+            stopPhase = .storedFailure
             if let failure = final.failure { throw failure }
         } catch {
             primary = state.current.failure ?? DVTFixtureTrafficFailure.sanitized(error, phase: "stop")
+            observation.stopFailed(DVTFixtureTrafficFailure.sanitized(error, phase: "stop"), at: stopPhase)
             cancellation.cancel()
+            observation.record(.taskJoinEntered)
             await task.value
+            observation.record(.taskJoined)
         }
-        do { try control.close() }
+        do { try control.close(); observation.record(.controlClosed) }
         catch {
+            observation.stopFailed(DVTFixtureTrafficFailure.sanitized(error, phase: "control_close"), at: .controlClose)
             let failure = DVTFixtureTrafficFailure.sanitized(error, phase: "control_close")
             if let original = primary { primary = original.appendingDetail("fixture_control_close_kind=\(failure.kind.rawValue)") }
             else { primary = failure }
@@ -180,12 +211,32 @@ private struct DVTFixtureTrafficState {
     var ended = false
     var termination: CommandResult.Termination?
     var failure: ToolkitError?
+    var failureOrigin: DVTFixtureObservation.FailureOrigin = .none
     var stopResult: Result<Void, ToolkitError>?
 
     var naturalExitVerified: Bool { finished && termination == .exited(0) }
 
-    mutating func record(_ error: ToolkitError) {
-        if failure == nil { failure = error }
+    var diagnosticSnapshot: DVTFixtureObservation.ProducerState {
+        let status: DVTFixtureObservation.StopResult
+        switch stopResult {
+        case .success?: status = .success
+        case .failure?: status = .failure
+        case nil: status = stopRequested ? .pending : .none
+        }
+        let observedTermination: DVTFixtureObservation.Termination
+        switch termination {
+        case .exited?: observedTermination = .exit
+        case .signaled?: observedTermination = .signal
+        case nil: observedTermination = .none
+        }
+        return DVTFixtureObservation.ProducerState(ready: ready, announced: readinessAnnounced, emitted: emissions,
+            finished: finished, ended: ended, stdoutBytes: standardOutputBytes, stderrBytes: standardErrorBytes,
+            termination: observedTermination, naturalExit: naturalExitVerified,
+            failureKind: DVTFixtureObservation.Kind.classify(failure), failureOrigin: failureOrigin, stopResult: status)
+    }
+
+    mutating func record(_ error: ToolkitError, origin: DVTFixtureObservation.FailureOrigin) {
+        if failure == nil { failure = error; failureOrigin = origin }
     }
 
     mutating func consume(_ event: CommandStreamEvent) throws -> Bool {
@@ -290,11 +341,17 @@ struct DVTFixtureTrafficTests {
         try SecureFileIO.writeNewFile(Data("R".utf8), to: control, mode: 0o600)
         let request = CommandRequest(executable: executable, arguments: [], timeout: 30,
                                      displayName: "DVT fixture process", terminationGracePeriod: 3)
-        let traffic = try await DVTFixtureTraffic.start(request: request, control: control, runner: runner)
+        let observation = DVTFixtureObservation()
+        let traffic = try await DVTFixtureTraffic.start(request: request, control: control, runner: runner, observation: observation)
         #expect(traffic.isRunning)
         #expect(traffic.confirmedEmissions > 0)
         try await traffic.stop()
         #expect(!traffic.isRunning)
+        let completed = observation.snapshot
+        #expect(completed.producer?.naturalExit == true)
+        #expect(completed.producer?.stopResult == .success)
+        #expect(completed.joined && completed.closed)
+        #expect(completed.command.contains { $0.phase == .processTerminated })
         #expect(try Data(contentsOf: control) == Data("S".utf8))
 
         // A repeated stop must not reopen the pathname or write through a recycled descriptor.

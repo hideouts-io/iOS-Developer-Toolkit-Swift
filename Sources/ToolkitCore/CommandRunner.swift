@@ -211,8 +211,21 @@ public struct ProcessCommandRunner: OwnedCommandRunning {
     }
 
     public func stream(_ request: CommandRequest, cancellation: CommandCancellation) -> AsyncThrowingStream<CommandStreamEvent, Error> {
+        ownedStream(request, cancellation: cancellation, timing: nil)
+    }
+
+    /// Observes an owned child without changing cancellation, output drainage, or deadlines.
+    package func stream(_ request: CommandRequest, cancellation: CommandCancellation,
+                        timing: CommandExecutionTiming) throws -> AsyncThrowingStream<CommandStreamEvent, Error> {
+        try timing.begin()
+        return ownedStream(request, cancellation: cancellation, timing: timing)
+    }
+
+    private func ownedStream(_ request: CommandRequest, cancellation: CommandCancellation,
+                             timing: CommandExecutionTiming?) -> AsyncThrowingStream<CommandStreamEvent, Error> {
         AsyncThrowingStream { continuation in
-            let execution = ProcessExecution(request: request, continuation: continuation, timing: nil)
+            let execution = ProcessExecution(request: request, continuation: continuation, timing: timing)
+            timing?.record(.executionAllocated)
             cancellation.register { execution.cancel() }
             continuation.onTermination = { termination in
                 cancellation.clear()

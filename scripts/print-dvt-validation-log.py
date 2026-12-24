@@ -16,10 +16,17 @@ def public_lines(lines: list[str]) -> list[str]:
         "deadlineCallbackEntered", "deadlineLockAcquired", "deadlineFired", "cancellationRequested",
         "terminationRequested", "terminationSignalReturned", "forceTerminationRequested", "processTerminated",
         "stdoutClosed", "stderrClosed", "outputDrainDeadlineFired", "resultReady", "resultPublished",
+        "commandEntered", "commandCreated", "readyWaitEntered", "readyWaitReturned", "readyWaitThrew",
+        "stopEntered", "controlWritten", "acknowledgementReturned", "taskJoinEntered", "taskJoined", "controlClosed",
         "prepared", "runner_returned", "runner_threw", "producer_stop_entered", "producer_stop_returned", "finished",
     ))
+    kinds = "none|timedOut|cancelled|commandFailed|fileSystem|protocolViolation|internalInconsistency|toolMissing|permissionDenied|other"
     patterns: tuple[re.Pattern[str], ...] = tuple(re.compile(pattern) for pattern in (
-        rf"\[dvt timing\] scope=(runner|wrapper|compile_runner|compile_wrapper) stage=({stages}) elapsed_ns=[0-9]{{1,20}}",
+        rf"\[dvt timing\] scope=(runner|wrapper|compile_runner|compile_wrapper|producer_runner|producer_wrapper) stage=({stages}) elapsed_ns=[0-9]{{1,20}}",
+        r"\[dvt producer\] snap=(startup|stopped) ready=(true|false) announced=(true|false) emitted=[0-9]{1,9} finished=(true|false) ended=(true|false)",
+        r"\[dvt producer\] snap=(startup|stopped) stdout_bytes=[0-9]{1,9} stderr_bytes=[0-9]{1,9} termination=(none|exit|signal) natural_exit=(true|false)",
+        rf"\[dvt producer\] snap=(startup|stopped) caught=({kinds}) stored=({kinds}) origin=(none|protocol|stream|unexpectedExit)",
+        rf"\[dvt producer\] snap=(startup|stopped) stop=(none|pending|success|failure) at=(none|controlWrite|acknowledgement|naturalExit|storedFailure|controlClose) kind=({kinds}) joined=(true|false) closed=(true|false) close_kind=({kinds})",
         r"\[dvt diagnostic\] phase=producer (ready=true|finished=true) emitted=[0-9]{1,9}( stderr_bytes=[0-9]{1,9})?",
         r"\[dvt diagnostic\] phase=record started=(true|false) notification_cancel_status=[0-9]{1,10}",
         r"\[dvt diagnostic\] phase=(record|contents|export) termination=(exit|signal)_-?[0-9]{1,3} stdout_bytes=[0-9]{1,9} stderr_bytes=[0-9]{1,9} stdout_truncated=(true|false) stderr_truncated=(true|false) ready_with_issues=(true|false)",

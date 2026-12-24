@@ -169,8 +169,26 @@ public struct ProcessCommandRunner: OwnedCommandRunning {
     public init() {}
 
     public func run(_ request: CommandRequest) async throws -> CommandResult {
+        try await completedResult(request, events: stream(request))
+    }
+
+    /// Observes the existing lifecycle without callbacks, logging, or changing any deadline.
+    package func run(_ request: CommandRequest, timing: CommandExecutionTiming) async throws -> CommandResult {
+        try timing.begin()
+        let events = AsyncThrowingStream<CommandStreamEvent, Error> { continuation in
+            let execution = ProcessExecution(request: request, continuation: continuation, timing: timing)
+            timing.record(.executionAllocated)
+            continuation.onTermination = { termination in
+                if case .cancelled = termination { execution.cancel() }
+            }
+            execution.start()
+        }
+        return try await completedResult(request, events: events)
+    }
+
+    private func completedResult(_ request: CommandRequest, events: AsyncThrowingStream<CommandStreamEvent, Error>) async throws -> CommandResult {
         var final: CommandResult?
-        for try await event in stream(request) {
+        for try await event in events {
             if case .finished(let result) = event { final = result }
         }
         if Task.isCancelled {
@@ -184,7 +202,7 @@ public struct ProcessCommandRunner: OwnedCommandRunning {
 
     public func stream(_ request: CommandRequest) -> AsyncThrowingStream<CommandStreamEvent, Error> {
         AsyncThrowingStream { continuation in
-            let execution = ProcessExecution(request: request, continuation: continuation)
+            let execution = ProcessExecution(request: request, continuation: continuation, timing: nil)
             continuation.onTermination = { termination in
                 if case .cancelled = termination { execution.cancel() }
             }
@@ -193,8 +211,21 @@ public struct ProcessCommandRunner: OwnedCommandRunning {
     }
 
     public func stream(_ request: CommandRequest, cancellation: CommandCancellation) -> AsyncThrowingStream<CommandStreamEvent, Error> {
+        ownedStream(request, cancellation: cancellation, timing: nil)
+    }
+
+    /// Observes an owned child without changing cancellation, output drainage, or deadlines.
+    package func stream(_ request: CommandRequest, cancellation: CommandCancellation,
+                        timing: CommandExecutionTiming) throws -> AsyncThrowingStream<CommandStreamEvent, Error> {
+        try timing.begin()
+        return ownedStream(request, cancellation: cancellation, timing: timing)
+    }
+
+    private func ownedStream(_ request: CommandRequest, cancellation: CommandCancellation,
+                             timing: CommandExecutionTiming?) -> AsyncThrowingStream<CommandStreamEvent, Error> {
         AsyncThrowingStream { continuation in
-            let execution = ProcessExecution(request: request, continuation: continuation)
+            let execution = ProcessExecution(request: request, continuation: continuation, timing: timing)
+            timing?.record(.executionAllocated)
             cancellation.register { execution.cancel() }
             continuation.onTermination = { termination in
                 cancellation.clear()
@@ -272,6 +303,7 @@ public enum ExecutableValidator {
 
 private final class ProcessExecution: @unchecked Sendable {
     private let request: CommandRequest
+    private let timing: CommandExecutionTiming?
     private let continuation: AsyncThrowingStream<CommandStreamEvent, Error>.Continuation
     private let lock = NSLock()
     private let process = Process()
@@ -291,19 +323,23 @@ private final class ProcessExecution: @unchecked Sendable {
     private var startedAt = Date()
     private static let logger = ToolkitLog.commands
 
-    init(request: CommandRequest, continuation: AsyncThrowingStream<CommandStreamEvent, Error>.Continuation) {
+    init(request: CommandRequest, continuation: AsyncThrowingStream<CommandStreamEvent, Error>.Continuation, timing: CommandExecutionTiming?) {
         self.request = request
         self.continuation = continuation
+        self.timing = timing
     }
 
     func start() {
+        timing?.record(.validationStarted)
         do {
             try ExecutableValidator.validate(request.executable)
         } catch {
+            timing?.record(.validationFailed)
             Self.logger.error("Refused to launch \(self.request.displayName, privacy: .public): \((error as? ToolkitError)?.kind.rawValue ?? "error", privacy: .public) \(String(describing: error), privacy: .private)")
             continuation.finish(throwing: error)
             return
         }
+        timing?.record(.validationCompleted)
 
         process.executableURL = request.executable
         process.arguments = request.arguments
@@ -325,11 +361,14 @@ private final class ProcessExecution: @unchecked Sendable {
                 : .exited(process.terminationStatus)
             self?.processTerminated(termination)
         }
+        timing?.record(.processConfigured)
 
         startedAt = Date()
+        timing?.record(.launchStarted)
         do {
             try process.run()
         } catch {
+            timing?.record(.launchFailed)
             outputPipe.fileHandleForReading.readabilityHandler = nil
             errorPipe.fileHandleForReading.readabilityHandler = nil
             Self.logger.error("Launch failed for \(self.request.displayName, privacy: .public): \(error.localizedDescription, privacy: .private)")
@@ -341,6 +380,7 @@ private final class ProcessExecution: @unchecked Sendable {
             ))
             return
         }
+        timing?.record(.launchReturned)
         Self.logger.info("Started \(self.request.displayName, privacy: .public) pid=\(self.process.processIdentifier, privacy: .public) args=\(self.request.arguments.joined(separator: " "), privacy: .private)")
 
         if let input = request.standardInput {
@@ -356,7 +396,9 @@ private final class ProcessExecution: @unchecked Sendable {
         }
 
         if let timeout = request.timeout {
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+            let deadline = DispatchTime.now() + timeout
+            timing?.record(.deadlineScheduled)
+            DispatchQueue.global().asyncAfter(deadline: deadline) { [weak self] in
                 self?.timeoutFired()
             }
         }
@@ -366,15 +408,21 @@ private final class ProcessExecution: @unchecked Sendable {
         lock.lock()
         let alreadyDone = finished || terminationStatus != nil
         cancelled = true
+        if !alreadyDone { timing?.record(.cancellationRequested) }
         lock.unlock()
         guard !alreadyDone else { return }
         stopProcess()
     }
 
     private func timeoutFired() {
+        let callbackEnteredAt = DispatchTime.now()
         lock.lock()
+        let lockAcquiredAt = DispatchTime.now()
         let alreadyDone = finished || terminationStatus != nil
-        if !alreadyDone { timedOut = true }
+        if !alreadyDone {
+            timedOut = true
+            timing?.recordDeadline(callbackEnteredAt: callbackEnteredAt, lockAcquiredAt: lockAcquiredAt)
+        }
         lock.unlock()
         guard !alreadyDone else { return }
         Self.logger.error("\(self.request.displayName, privacy: .public) exceeded its time limit")
@@ -384,10 +432,13 @@ private final class ProcessExecution: @unchecked Sendable {
     private func stopProcess() {
         guard process.isRunning else { return }
         let pid = process.processIdentifier
+        timing?.record(.terminationRequested)
         process.terminate()
+        timing?.record(.terminationSignalReturned)
         let grace = request.terminationGracePeriod
         DispatchQueue.global().asyncAfter(deadline: .now() + grace) { [weak self] in
             guard let self, self.process.isRunning else { return }
+            self.timing?.record(.forceTerminationRequested)
             Self.logger.error("Force-stopping pid \(pid, privacy: .public) after \(grace, privacy: .public)s grace period")
             kill(pid, SIGKILL)
         }
@@ -408,6 +459,9 @@ private final class ProcessExecution: @unchecked Sendable {
                 outputPipe.fileHandleForReading.readabilityHandler = nil
             }
             let ready = terminationStatus != nil && stdoutClosed && stderrClosed
+            // The recorder has no callbacks or reverse lock dependency. Stamp the EOF before
+            // another callback can publish a result and its caller snapshots the observation.
+            timing?.record(isError ? .stderrClosed : .stdoutClosed)
             lock.unlock()
             if ready { finish() }
             return
@@ -427,6 +481,7 @@ private final class ProcessExecution: @unchecked Sendable {
     }
 
     private func processTerminated(_ termination: CommandResult.Termination) {
+        timing?.record(.processTerminated)
         lock.lock()
         terminationStatus = termination
         let ready = stdoutClosed && stderrClosed
@@ -437,9 +492,18 @@ private final class ProcessExecution: @unchecked Sendable {
             // A grandchild can keep a pipe open after the child exits. Give the pipes a short
             // window to reach EOF, then finish with what was captured.
             DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak self] in
-                self?.finish()
+                self?.finishAfterDrainDeadline()
             }
         }
+    }
+
+    private func finishAfterDrainDeadline() {
+        lock.lock()
+        let alreadyDone = finished
+        if !alreadyDone { timing?.record(.outputDrainDeadlineFired) }
+        lock.unlock()
+        guard !alreadyDone else { return }
+        finish()
     }
 
     private func finish() {
@@ -462,6 +526,7 @@ private final class ProcessExecution: @unchecked Sendable {
         let wasCancelled = cancelled
         let wasTimedOut = timedOut
         lock.unlock()
+        timing?.record(.resultReady)
 
         outputPipe.fileHandleForReading.readabilityHandler = nil
         errorPipe.fileHandleForReading.readabilityHandler = nil
@@ -469,10 +534,15 @@ private final class ProcessExecution: @unchecked Sendable {
         Self.logger.info("Finished \(self.request.displayName, privacy: .public) status=\(String(describing: termination), privacy: .public) duration=\(result.duration, format: .fixed(precision: 2), privacy: .public)s")
 
         if wasTimedOut, let timeout = request.timeout {
-            continuation.finish(throwing: ToolkitError.timedOut(request.displayName, after: timeout).appendingDetail(result.technicalSummary))
+            let error = ToolkitError.timedOut(request.displayName, after: timeout).appendingDetail(result.technicalSummary)
+            timing?.record(.resultPublished)
+            continuation.finish(throwing: error)
         } else if wasCancelled {
-            continuation.finish(throwing: ToolkitError.cancelled(request.displayName))
+            let error = ToolkitError.cancelled(request.displayName)
+            timing?.record(.resultPublished)
+            continuation.finish(throwing: error)
         } else {
+            timing?.record(.resultPublished)
             continuation.yield(.finished(result))
             continuation.finish()
         }

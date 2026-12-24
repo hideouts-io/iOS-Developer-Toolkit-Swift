@@ -55,6 +55,9 @@ public final class FakeDeviceServer: @unchecked Sendable {
     private var nextPort: UInt16 = 49_152
     private let lock = NSLock()
     private var serverChannel: Channel?
+    private var discoveryListener: DeviceChannel?
+    private var discoveryListenerReady = false
+    private var listedDevices: [USBMuxDevice]?
     public private(set) var receivedServiceRequests: [PlistValue] = []
 
     public init() throws {
@@ -81,6 +84,11 @@ public final class FakeDeviceServer: @unchecked Sendable {
         lock.withLock { services[name] = handler }
     }
 
+    /// Sets the typed device records returned by subsequent real ListDevices exchanges.
+    public func setListedDevices(_ devices: [USBMuxDevice]) {
+        lock.withLock { listedDevices = devices }
+    }
+
     public func start() async throws {
         let bootstrap = ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .childChannelInitializer { [self] child in
@@ -95,24 +103,51 @@ public final class FakeDeviceServer: @unchecked Sendable {
     }
 
     public func stop() async {
+        let listener = lock.withLock {
+            let connection = discoveryListener
+            discoveryListener = nil
+            discoveryListenerReady = false
+            return connection
+        }
+        await listener?.close()
         try? await serverChannel?.close().get()
         try? FileManager.default.removeItem(at: directory)
+    }
+
+    /// Initial Listen frames have been flushed before controlled events can be sent.
+    public var hasDiscoveryListener: Bool { lock.withLock { discoveryListenerReady } }
+
+    public func sendDiscoveryEvent(_ event: USBMuxEvent) async throws {
+        guard let listener = lock.withLock({ discoveryListenerReady ? discoveryListener : nil }) else {
+            throw ToolkitError(.internalInconsistency, message: "The controlled discovery listener is not ready.")
+        }
+        let message: PlistValue
+        switch event {
+        case .attached(let device):
+            message = Self.attachmentMessage(device)
+        case .detached(let deviceID):
+            message = ["MessageType": "Detached", "DeviceID": .integer(Int64(deviceID))]
+        case .paired(let deviceID):
+            message = ["MessageType": "Paired", "DeviceID": .integer(Int64(deviceID))]
+        }
+        try await send(message, on: listener)
     }
 
     // MARK: usbmuxd
 
     private var attachedMessage: PlistValue {
-        [
-            "MessageType": "Attached",
-            "DeviceID": .integer(Int64(deviceID)),
-            "Properties": [
-                "SerialNumber": .string(serial),
-                "ConnectionType": "USB",
-                "DeviceID": .integer(Int64(deviceID)),
-                "ProductID": 4776,
-                "LocationID": 1,
-            ],
+        Self.attachmentMessage(USBMuxDevice(deviceID: deviceID, udid: serial, connectionType: "USB", productID: 4776, locationID: 1))
+    }
+
+    private static func attachmentMessage(_ device: USBMuxDevice) -> PlistValue {
+        var properties: [String: PlistValue] = [
+            "SerialNumber": .string(device.serialNumber),
+            "ConnectionType": .string(device.connectionType),
+            "DeviceID": .integer(Int64(device.deviceID)),
         ]
+        if let productID = device.productID { properties["ProductID"] = .integer(Int64(productID)) }
+        if let locationID = device.locationID { properties["LocationID"] = .integer(Int64(locationID)) }
+        return ["MessageType": "Attached", "DeviceID": .integer(Int64(device.deviceID)), "Properties": .dictionary(properties)]
     }
 
     private func send(_ value: PlistValue, on connection: DeviceChannel) async throws {
@@ -124,7 +159,9 @@ public final class FakeDeviceServer: @unchecked Sendable {
             let message = try await USBMuxClient.readMessage(from: connection, timeout: 10)
             switch message["MessageType"]?.stringValue {
             case "ListDevices":
-                try await send(["DeviceList": [attachedMessage]], on: connection)
+                let override = lock.withLock { listedDevices }
+                let messages: [PlistValue] = override.map { $0.map(Self.attachmentMessage) } ?? [attachedMessage]
+                try await send(["DeviceList": .array(messages)], on: connection)
             case "ReadPairRecord":
                 if pairRecordAvailable, message["PairRecordID"]?.stringValue == serial {
                     try await send(["PairRecordData": .data(try TestPairing.pairRecord.encoded(format: .binary))], on: connection)
@@ -134,10 +171,25 @@ public final class FakeDeviceServer: @unchecked Sendable {
             case "ReadBUID":
                 try await send(["BUID": .string(TestPairing.systemBUID)], on: connection)
             case "Listen":
+                lock.withLock {
+                    discoveryListener = connection
+                    discoveryListenerReady = false
+                }
+                defer {
+                    lock.withLock {
+                        if discoveryListener === connection {
+                            discoveryListener = nil
+                            discoveryListenerReady = false
+                        }
+                    }
+                }
                 try await send(["MessageType": "Result", "Number": 0], on: connection)
                 try await send(attachedMessage, on: connection)
                 if listenSendsDetach {
                     try await send(["MessageType": "Detached", "DeviceID": .integer(Int64(deviceID))], on: connection)
+                }
+                lock.withLock {
+                    if discoveryListener === connection { discoveryListenerReady = true }
                 }
                 _ = try? await connection.readSome()
             case "Connect":

@@ -155,11 +155,19 @@ public actor DeviceDiscovery {
         }
     }
 
+    private struct EnrichmentTask: Sendable {
+        let generation: UUID
+        let task: Task<Void, Never>
+    }
+
     private let configuration: Configuration
+    private let enrichDevice: @Sendable (USBMuxDevice, USBMuxClient) async -> LockdownEnrichment
+    private let listUSBMuxDevices: @Sendable (USBMuxClient) async throws -> [USBMuxDevice]
     private let logger = ToolkitLog.deviceDiscovery
     private var usbmuxDevices: [Int: USBMuxDevice] = [:]
+    private var usbmuxRefreshGeneration: UUID?
     private var enrichment: [String: LockdownEnrichment] = [:]
-    private var enrichmentTasks: [String: Task<Void, Never>] = [:]
+    private var enrichmentTasks: [String: EnrichmentTask] = [:]
     private var coreDeviceRecords: [CoreDeviceRecord] = []
     private var simulatorRecords: [SimulatorRecord] = []
     private var snapshot = DiscoverySnapshot()
@@ -172,7 +180,18 @@ public actor DeviceDiscovery {
 
     public init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
+        enrichDevice = { device, usbmux in await Self.enrich(device, usbmux: usbmux) }
+        listUSBMuxDevices = { try await $0.listDevices() }
     }
+
+    init(configuration: Configuration, enrichDevice: @escaping @Sendable (USBMuxDevice, USBMuxClient) async -> LockdownEnrichment, listUSBMuxDevices: @escaping @Sendable (USBMuxClient) async throws -> [USBMuxDevice]) {
+        self.configuration = configuration
+        self.enrichDevice = enrichDevice
+        self.listUSBMuxDevices = listUSBMuxDevices
+    }
+
+    /// Captures the actual current operations independently of buffered snapshot delivery.
+    var pendingEnrichmentTasks: [Task<Void, Never>] { enrichmentTasks.values.map(\.task) }
 
     public var current: DiscoverySnapshot { snapshot }
 
@@ -222,9 +241,10 @@ public actor DeviceDiscovery {
     }
 
     public func stop() {
+        usbmuxRefreshGeneration = nil
         tasks.forEach { $0.cancel() }
         tasks.removeAll()
-        enrichmentTasks.values.forEach { $0.cancel() }
+        pendingEnrichmentTasks.forEach { $0.cancel() }
         enrichmentTasks.removeAll()
         coreDeviceRefreshTask?.cancel()
         simulatorRefreshTask?.cancel()
@@ -237,10 +257,13 @@ public actor DeviceDiscovery {
 
     /// Explicit refresh ("Refresh" button, ⌘R).
     public func refreshAll() async {
-        await refreshUSBMuxList()
+        guard !Task.isCancelled else { return }
+        guard let generation = await refreshUSBMuxList(),
+              !Task.isCancelled, usbmuxRefreshGeneration == generation else { return }
         async let core: Void = refreshCoreDevice()
         async let sims: Void = refreshSimulators()
         _ = await (core, sims)
+        guard !Task.isCancelled, usbmuxRefreshGeneration == generation else { return }
         for device in usbmuxDevices.values { scheduleEnrichment(device, force: true) }
     }
 
@@ -255,7 +278,7 @@ public actor DeviceDiscovery {
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
                 continue
             }
-            await refreshUSBMuxList()
+            _ = await refreshUSBMuxList()
             do {
                 for try await event in configuration.usbmux.listen() {
                     backoff = 1
@@ -269,17 +292,24 @@ public actor DeviceDiscovery {
         }
     }
 
-    private func refreshUSBMuxList() async {
+    /// Returns the accepted request identity, including for a genuine current source failure.
+    private func refreshUSBMuxList() async -> UUID? {
+        guard !Task.isCancelled else { return nil }
+        let generation = UUID()
+        usbmuxRefreshGeneration = generation
         do {
-            let devices = try await configuration.usbmux.listDevices()
+            let devices = try await listUSBMuxDevices(configuration.usbmux)
+            guard !Task.isCancelled, usbmuxRefreshGeneration == generation else { return nil }
             usbmuxDevices = Dictionary(devices.map { ($0.deviceID, $0) }, uniquingKeysWith: { $1 })
             snapshot.usbmux = .available(count: Set(devices.map(\.udid)).count)
             for device in devices { scheduleEnrichment(device, force: false) }
         } catch {
+            guard !Task.isCancelled, usbmuxRefreshGeneration == generation else { return nil }
             usbmuxDevices = [:]
             snapshot.usbmux = .unavailable(reason: (error as? ToolkitError)?.message ?? error.localizedDescription)
         }
         publish()
+        return generation
     }
 
     private func handle(_ event: USBMuxEvent) async {
@@ -292,8 +322,8 @@ public actor DeviceDiscovery {
         case .detached(let deviceID):
             logger.info("Device detached")
             if let device = usbmuxDevices.removeValue(forKey: deviceID),
-               !usbmuxDevices.values.contains(where: { $0.udid == device.udid }) {
-                enrichmentTasks[DeviceMerger.key(device.udid)]?.cancel()
+               !usbmuxDevices.values.contains(where: { DeviceMerger.key($0.udid) == DeviceMerger.key(device.udid) }) {
+                enrichmentTasks[DeviceMerger.key(device.udid)]?.task.cancel()
                 enrichmentTasks[DeviceMerger.key(device.udid)] = nil
                 enrichment[DeviceMerger.key(device.udid)] = nil
             }
@@ -309,19 +339,24 @@ public actor DeviceDiscovery {
     // MARK: Lockdown enrichment
 
     private func scheduleEnrichment(_ device: USBMuxDevice, force: Bool) {
-        guard configuration.enrichWithLockdown else { return }
+        guard !Task.isCancelled, configuration.enrichWithLockdown else { return }
         let identifier = DeviceMerger.key(device.udid)
         if !force, enrichment[identifier] != nil || enrichmentTasks[identifier] != nil { return }
-        enrichmentTasks[identifier]?.cancel()
+        enrichmentTasks[identifier]?.task.cancel()
+        let generation = UUID()
         let usbmux = configuration.usbmux
-        enrichmentTasks[identifier] = Task { [weak self] in
-            let result = await Self.enrich(device, usbmux: usbmux)
-            await self?.store(result, for: identifier)
+        let enrichDevice = enrichDevice
+        let task = Task { [weak self] in
+            let result = await enrichDevice(device, usbmux)
+            await self?.store(Task.isCancelled ? nil : result, for: identifier, generation: generation)
         }
+        enrichmentTasks[identifier] = EnrichmentTask(generation: generation, task: task)
     }
 
-    private func store(_ result: LockdownEnrichment, for identifier: String) {
+    private func store(_ result: LockdownEnrichment?, for identifier: String, generation: UUID) {
+        guard enrichmentTasks[identifier]?.generation == generation else { return }
         enrichmentTasks[identifier] = nil
+        guard let result else { return }
         guard usbmuxDevices.values.contains(where: { DeviceMerger.key($0.udid) == identifier }) else { return }
         enrichment[identifier] = result
         publish()

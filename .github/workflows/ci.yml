@@ -120,6 +120,64 @@ jobs:
           IDT_SIMULATOR_TESTS: "1"
         run: swift test --filter RealSimulator
 
+  dvt-strict:
+    name: Strict DVT capture (Xcode ${{ matrix.xcode_version }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - xcode_version: "27.2"
+            xcode_build: "27B52"
+            developer_dir: /Applications/Xcode_27.2.app/Contents/Developer
+            runner: xcode-27
+          - xcode_version: "26.6"
+            xcode_build: "17F113"
+            developer_dir: /Applications/Xcode_26.6.0.app/Contents/Developer
+            runner: macos-26
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: ${{ matrix.developer_dir }}
+      EXPECTED_XCODE_VERSION: ${{ matrix.xcode_version }}
+      EXPECTED_XCODE_BUILD: ${{ matrix.xcode_build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify the selected toolchain and record host metadata
+        run: |
+          set -euo pipefail
+          if [[ ! -d "$DEVELOPER_DIR" ]]; then
+            printf 'Expected Xcode %s build %s is not installed on this runner.\n' "$EXPECTED_XCODE_VERSION" "$EXPECTED_XCODE_BUILD" >&2
+            exit 1
+          fi
+          xcodebuild -version
+          expected_xcode="$(printf 'Xcode %s\nBuild version %s' "$EXPECTED_XCODE_VERSION" "$EXPECTED_XCODE_BUILD")"
+          if [[ "$(xcodebuild -version)" != "$expected_xcode" ]]; then
+            printf 'Expected Xcode %s build %s; selected toolchain differs.\n' "$EXPECTED_XCODE_VERSION" "$EXPECTED_XCODE_BUILD" >&2
+            exit 1
+          fi
+          xcrun xctrace version
+          swift --version
+          sw_vers -productVersion
+          uname -m
+          [[ "$ImageOS" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
+          [[ "$ImageVersion" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
+          printf 'image_os=%s image_version=%s\n' "$ImageOS" "$ImageVersion"
+      - name: Require DVT recording start, export, known content, and cleanup
+        env:
+          IDT_DVT_SIMULATOR_TESTS: "1"
+        run: |
+          set -euo pipefail
+          umask 077
+          set +e
+          swift test -j 2 -Xswiftc -warnings-as-errors --filter DVTStandaloneSimulatorTests > "$RUNNER_TEMP/dvt-validation.log" 2>&1
+          test_status=$?
+          set -e
+          python3 scripts/print-dvt-validation-log.py "$RUNNER_TEMP/dvt-validation.log" "$test_status"
+
   release-build:
     name: Release packaging
     runs-on: macos-26

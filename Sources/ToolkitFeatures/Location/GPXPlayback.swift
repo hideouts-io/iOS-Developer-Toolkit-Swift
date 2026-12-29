@@ -75,6 +75,16 @@ public actor GPXPlayback {
 
     /// Plays to completion or until the task is cancelled. Progress reports (index, total).
     public func run(progress: @escaping @Sendable (Int, Int) -> Void) async throws {
+        try await runReportingWrites { index, total in progress(index, total) }
+    }
+
+    /// Awaits each successful write report before completing or observing cancellation.
+    /// Callers can retain cleanup ownership even when cancellation arrives during a write.
+    public func runReportingWrites(progress: @escaping @Sendable (Int, Int) async -> Void) async throws {
+        guard state == .idle else {
+            throw ToolkitError(.invalidInput, message: "This GPX playback has already started.", recovery: "Create a new playback after the current playback has stopped.")
+        }
+        state = .playing(index: 0, total: points.count)
         let start = ContinuousClock.now
         for (index, point) in points.enumerated() {
             let due = start + .milliseconds(Int64(offsets[index] * 1000))
@@ -87,11 +97,19 @@ public actor GPXPlayback {
             do {
                 try await controller.set(latitude: point.coordinates.latitude, longitude: point.coordinates.longitude, on: target)
             } catch {
-                state = .failed((error as? ToolkitError)?.message ?? error.localizedDescription)
+                state = OperationOutcome.from(error) == .cancelled
+                    ? .stopped
+                    : .failed((error as? ToolkitError)?.message ?? error.localizedDescription)
                 throw error
             }
             state = .playing(index: index + 1, total: points.count)
-            progress(index + 1, points.count)
+            await progress(index + 1, points.count)
+            do {
+                try Task.checkCancellation()
+            } catch {
+                state = .stopped
+                throw ToolkitError.cancelled("GPX playback")
+            }
         }
         state = .finished
     }

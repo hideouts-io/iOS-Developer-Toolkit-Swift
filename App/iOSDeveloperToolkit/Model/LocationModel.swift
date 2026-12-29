@@ -28,18 +28,29 @@ final class LocationModel {
 
     var playbackProgress: (index: Int, total: Int)?
     var playbackTarget: DeviceTarget?
-    /// The device whose location this app last changed, kept for Clear even if the selection moves.
+    /// Retains the captured cleanup target when a write may have applied before a command failed.
     var lastSimulatedTarget: DeviceTarget?
     private var playbackTask: Task<Void, Never>?
+    private var playbackID: UUID?
+    private(set) var playbackOutcome: OperationOutcome?
+    private var isClearing = false
+    private var isMutating = false
+    private var mutationWaiters: [CheckedContinuation<Void, Never>] = []
 
-    let evidenceDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/\(ToolkitVersion.applicationName) Location Logs")
+    let evidenceDirectory: URL
 
     init() {
+        evidenceDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/\(ToolkitVersion.applicationName) Location Logs")
         // Screenshot mode shows sample places so personal saved places never appear in docs.
         savedLocations = ScreenshotHarness.isCapturing
             ? [SavedLocation(name: "Apple Park", coordinates: Coordinates(latitude: 37.3349, longitude: -122.0090)),
                SavedLocation(name: "London Eye", coordinates: Coordinates(latitude: 51.5033, longitude: -0.1196))]
             : (try? LocationLab.loadSavedLocations()) ?? []
+    }
+
+    init(evidenceDirectory: URL, savedLocations: [SavedLocation]) {
+        self.evidenceDirectory = evidenceDirectory
+        self.savedLocations = savedLocations
     }
 
     var coordinates: Coordinates? {
@@ -105,6 +116,8 @@ final class LocationModel {
     // MARK: Device operations
 
     func setLocation(app: AppModel, target: DeviceTarget) async {
+        guard beginMutation(app: app) else { return }
+        defer { finishMutation() }
         let coordinates: Coordinates
         do { coordinates = try LocationLab.validate(latitude: latitudeText, longitude: longitudeText) } catch { app.present(error); return }
         let controller = app.executor.location
@@ -121,7 +134,16 @@ final class LocationModel {
     }
 
     func clear(app: AppModel, target: DeviceTarget) async {
-        stopPlayback()
+        guard !isClearing else {
+            app.present(ToolkitError.invalidInput("Location cleanup is already in progress. Wait for it to finish."))
+            return
+        }
+        isClearing = true
+        defer { isClearing = false }
+        await stopPlaybackAndWait()
+        if isMutating {
+            await withCheckedContinuation { mutationWaiters.append($0) }
+        }
         let controller = app.executor.location
         let mechanism = controller.mechanism(for: target).rawValue
         let succeeded = await app.run("Clear simulated location", workspace: .location, target: target, transport: mechanism) { _ in
@@ -148,6 +170,8 @@ final class LocationModel {
 
     /// Starts constant-speed movement handled by the device service (iOS 17+ and simulators).
     func startNativeRoute(app: AppModel, target: DeviceTarget) async {
+        guard beginMutation(app: app) else { return }
+        defer { finishMutation() }
         let waypoints: [Coordinates]
         do { waypoints = try LocationLab.parseRouteWaypoints(waypointsText) } catch { app.present(error); return }
         let controller = app.executor.location
@@ -181,7 +205,11 @@ final class LocationModel {
     var isPlaying: Bool { playbackTask != nil }
 
     func startPlayback(app: AppModel, target: DeviceTarget) {
-        guard let inspection = gpxInspection, playbackTask == nil else { return }
+        guard playbackTask == nil, !isClearing, !isMutating else {
+            app.present(ToolkitError.invalidInput("A location operation is still running or stopping. Wait for it to finish before starting playback."))
+            return
+        }
+        guard let inspection = gpxInspection else { return }
         let timing: PlaybackTiming = ignoreRecordedTiming ? .fixedInterval(seconds: fixedIntervalSeconds) : .recorded(jitterMilliseconds: jitterMilliseconds)
         let playback: GPXPlayback
         do {
@@ -190,27 +218,79 @@ final class LocationModel {
             app.present(error)
             return
         }
+        let id = UUID()
+        playbackID = id
         playbackTarget = target
         lastSimulatedTarget = target
+        playbackOutcome = nil
         let mechanism = app.executor.location.mechanism(for: target).rawValue
         log("gpx-play", status: "started", target: target, mechanism: mechanism, coordinates: inspection.firstPoint, gpx: inspection, detail: "\(inspection.trackPointCount) points")
-        playbackTask = Task { [weak self] in
+        playbackTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             _ = await app.run("GPX playback", workspace: .location, target: target, transport: mechanism, outputPaths: [inspection.url.path]) { operation in
-                try await playback.run { index, total in
+                try await playback.runReportingWrites { index, total in
                     operation.report("Point \(index) of \(total)", progress: Double(index) / Double(total))
-                    Task { @MainActor in self?.playbackProgress = (index, total) }
+                    await self.recordPlaybackWrite(id: id, target: target, index: index, total: total)
                 }
                 return true
             }
-            self?.log("gpx-play", status: "finished", target: target, mechanism: mechanism, gpx: inspection, detail: "")
-            self?.playbackTask = nil
-            self?.playbackProgress = nil
+            let state = await playback.state
+            guard self.playbackID == id else { return }
+            let outcome: OperationOutcome
+            let detail: String
+            switch state {
+            case .finished:
+                outcome = .succeeded
+                detail = "\(inspection.trackPointCount) points sent"
+            case .stopped:
+                outcome = .cancelled
+                detail = "\(self.playbackProgress?.index ?? 0) of \(inspection.trackPointCount) points sent"
+            case .failed(let message):
+                outcome = .failed
+                detail = message
+            case .idle, .playing:
+                outcome = .failed
+                detail = "Playback ended before its location source completed."
+            }
+            self.log("gpx-play", status: outcome == .succeeded ? "finished" : outcome.rawValue, target: target, mechanism: mechanism, gpx: inspection, detail: detail)
+            self.playbackOutcome = outcome
+            self.playbackID = nil
+            self.playbackTask = nil
+            self.playbackProgress = nil
+            self.playbackTarget = nil
         }
     }
 
     func stopPlayback() {
         playbackTask?.cancel()
-        playbackTask = nil
-        playbackProgress = nil
+    }
+
+    /// Clear waits for the captured source and its successful-write reports to settle.
+    private func stopPlaybackAndWait() async {
+        guard let task = playbackTask else { return }
+        stopPlayback()
+        await task.value
+    }
+
+    private func recordPlaybackWrite(id: UUID, target: DeviceTarget, index: Int, total: Int) {
+        guard playbackID == id else { return }
+        playbackProgress = (index, total)
+        lastSimulatedTarget = target
+    }
+
+    private func beginMutation(app: AppModel) -> Bool {
+        guard !isClearing, !isMutating, !isPlaying else {
+            app.present(ToolkitError.invalidInput("A location operation is still running or stopping. Wait for it to finish before changing location."))
+            return false
+        }
+        isMutating = true
+        return true
+    }
+
+    private func finishMutation() {
+        isMutating = false
+        let waiters = mutationWaiters
+        mutationWaiters = []
+        for waiter in waiters { waiter.resume() }
     }
 }

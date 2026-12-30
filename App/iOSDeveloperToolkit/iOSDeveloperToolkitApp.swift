@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel?
     @MainActor private var terminationTask: Task<Void, Never>?
     @MainActor private var isConfirmingTermination = false
+    @MainActor private var isReadyToTerminate = false
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         MainActor.assumeIsolated {
@@ -67,8 +68,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
             guard let model else { return .terminateNow }
-            guard terminationTask == nil else { return .terminateLater }
             guard !isConfirmingTermination else { return .terminateCancel }
+            if isReadyToTerminate {
+                isReadyToTerminate = false
+                isConfirmingTermination = true
+                defer { isConfirmingTermination = false }
+                return finishReadyTermination(model)
+            }
+            guard terminationTask == nil else { return .terminateCancel }
             isConfirmingTermination = true
             defer { isConfirmingTermination = false }
             let busy = !model.operations.isEmpty || model.firmware.isInstalling || model.logs.sessions.contains { $0.state.isActive }
@@ -93,15 +100,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 explainFirmwareWriting()
                 return .terminateCancel
             }
+            if !model.firmware.isInstalling, !model.location.needsTerminationCleanup {
+                return finishReadyTermination(model)
+            }
             // Refuse new location writes before any firmware or cleanup await can yield.
             model.location.beginTermination()
             terminationTask = Task { @MainActor in
-                let ready = await self.finishTermination(model)
-                if !ready { model.location.cancelTermination() }
-                sender.reply(toApplicationShouldTerminate: ready)
+                let ready = await self.prepareTermination(model)
                 self.terminationTask = nil
+                guard ready else {
+                    model.location.cancelTermination()
+                    return
+                }
+                self.isReadyToTerminate = true
+                sender.terminate(nil)
             }
-            return .terminateLater
+            // AppKit's terminate-later modal loop can block MainActor tasks. Cancel this
+            // request, finish owned work on the normal loop, then request synchronous quit.
+            return .terminateCancel
         }
     }
 
@@ -115,7 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor
-    private func finishTermination(_ model: AppModel) async -> Bool {
+    private func prepareTermination(_ model: AppModel) async -> Bool {
         guard !model.firmware.terminationBlocked else {
             explainFirmwareWriting()
             return false
@@ -149,8 +165,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.present(ToolkitError(.invalidInput, message: "A firmware installation started while quitting was waiting. The app will remain open.", recovery: "Wait for the installation to finish, then try quitting again.", technicalDetail: nil))
             return false
         }
-        model.stop()
         return true
+    }
+
+    @MainActor
+    private func finishReadyTermination(_ model: AppModel) -> NSApplication.TerminateReply {
+        guard !model.firmware.terminationBlocked else {
+            model.location.cancelTermination()
+            explainFirmwareWriting()
+            return .terminateCancel
+        }
+        guard !model.firmware.isInstalling else {
+            model.location.cancelTermination()
+            model.present(ToolkitError(.invalidInput, message: "A firmware installation started before quitting completed. The app will remain open.", recovery: "Wait for the installation to finish, then try quitting again.", technicalDetail: nil))
+            return .terminateCancel
+        }
+        guard !model.location.needsTerminationCleanup else {
+            model.location.cancelTermination()
+            model.present(ToolkitError(.invalidInput, message: "Location cleanup is still pending. The app will remain open.", recovery: "Wait for the location operation to settle and clear each retained target, then try quitting again.", technicalDetail: nil))
+            return .terminateCancel
+        }
+        model.stop()
+        return .terminateNow
     }
 
     @MainActor

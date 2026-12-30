@@ -62,6 +62,10 @@ final class LocationModel {
 
     var cleanupTargets: [LocationCleanupTarget] { cleanup.targets }
 
+    var needsTerminationCleanup: Bool {
+        isMutating || isPlaying || isClearing || !cleanupTargets.isEmpty
+    }
+
     /// Adds the coordinate in the latitude and longitude fields to the end of the route.
     func addCurrentWaypoint(app: AppModel) {
         do {

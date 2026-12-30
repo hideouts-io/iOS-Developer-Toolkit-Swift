@@ -28,12 +28,13 @@ final class LocationModel {
 
     var playbackProgress: (index: Int, total: Int)?
     var playbackTarget: DeviceTarget?
-    /// Retains the captured cleanup target when a write may have applied before a command failed.
-    var lastSimulatedTarget: DeviceTarget?
+    private(set) var cleanup = LocationCleanup(targets: [])
+    private(set) var isTerminating = false
     private var playbackTask: Task<Void, Never>?
     private var playbackID: UUID?
     private(set) var playbackOutcome: OperationOutcome?
     private var isClearing = false
+    private var clearWaiters: [CheckedContinuation<Void, Never>] = []
     private var isMutating = false
     private var mutationWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -58,6 +59,8 @@ final class LocationModel {
     }
 
     var speedKmh: Double { travelPreset.speedKmh ?? customSpeedKmh }
+
+    var cleanupTargets: [LocationCleanupTarget] { cleanup.targets }
 
     /// Adds the coordinate in the latitude and longitude fields to the end of the route.
     func addCurrentWaypoint(app: AppModel) {
@@ -122,39 +125,110 @@ final class LocationModel {
         do { coordinates = try LocationLab.validate(latitude: latitudeText, longitude: longitudeText) } catch { app.present(error); return }
         let controller = app.executor.location
         let mechanism = controller.mechanism(for: target).rawValue
+        cleanup = cleanup.capturing(target)
         let succeeded = await app.run("Set simulated location", workspace: .location, target: target, transport: mechanism) { _ in
             try await controller.set(latitude: coordinates.latitude, longitude: coordinates.longitude, on: target)
             return true
         }
         log("set", status: succeeded == true ? "succeeded" : "failed", target: target, mechanism: mechanism, coordinates: coordinates, detail: "")
         if succeeded == true {
-            lastSimulatedTarget = target
             app.statusMessage = "\(target.name) now reports \(coordinates.formatted)."
         }
     }
 
     func clear(app: AppModel, target: DeviceTarget) async {
-        guard !isClearing else {
+        guard !isClearing, !isTerminating else {
             app.present(ToolkitError.invalidInput("Location cleanup is already in progress. Wait for it to finish."))
             return
         }
+        guard cleanup.capturedTarget(for: target) != nil else {
+            presentUntrackedTarget(app: app, target: target)
+            return
+        }
         isClearing = true
-        defer { isClearing = false }
+        defer { finishClear() }
         await stopPlaybackAndWait()
         if isMutating {
             await withCheckedContinuation { mutationWaiters.append($0) }
         }
+        _ = await clearCapturedTarget(app: app, target: target)
+    }
+
+    /// Refuses new location writes before termination awaits firmware or cleanup work.
+    func beginTermination() {
+        isTerminating = true
+    }
+
+    func cancelTermination() {
+        isTerminating = false
+    }
+
+    /// Existing writes and cleanup settle before every retained target is attempted.
+    /// Failure preserves the target and keeps the app open for an explicit retry.
+    func clearAllForTermination(app: AppModel) async -> Bool {
+        guard isTerminating else {
+            app.present(ToolkitError(.internalInconsistency, message: "Location cleanup was requested before quitting began.", recovery: "Try quitting again.", technicalDetail: nil))
+            return false
+        }
+        while isClearing {
+            await withCheckedContinuation { clearWaiters.append($0) }
+        }
+        isClearing = true
+        defer { finishClear() }
+        await stopPlaybackAndWait()
+        if isMutating {
+            await withCheckedContinuation { mutationWaiters.append($0) }
+        }
+        let targets = cleanupTargets.map(\.target)
+        for target in targets {
+            _ = await clearCapturedTarget(app: app, target: target)
+        }
+        guard cleanupTargets.isEmpty else {
+            app.present(ToolkitError(.commandFailed, message: "Location cleanup remains unresolved for \(cleanupTargets.count) target(s). The app will remain open.", recovery: "Use Clear beside each retained location target, then try quitting again.", technicalDetail: nil))
+            return false
+        }
+        return true
+    }
+
+    private func clearCapturedTarget(app: AppModel, target: DeviceTarget) async -> Bool {
+        guard let captured = cleanup.capturedTarget(for: target) else {
+            presentUntrackedTarget(app: app, target: target)
+            return false
+        }
+        let target = captured.target
         let controller = app.executor.location
         let mechanism = controller.mechanism(for: target).rawValue
+        let failure = LockedValue<String?>(nil)
         let succeeded = await app.run("Clear simulated location", workspace: .location, target: target, transport: mechanism) { _ in
-            try await controller.clear(on: target)
+            do {
+                try await controller.clear(on: target)
+                return true
+            } catch {
+                failure.withLock { $0 = (error as? ToolkitError)?.message ?? "Location cleanup did not complete. Try Clear again." }
+                throw error
+            }
+        }
+        let failureMessage = failure.current
+        log("clear", status: succeeded == true ? "succeeded" : "failed", target: target, mechanism: mechanism, detail: failureMessage ?? "")
+        if succeeded == true {
+            cleanup = cleanup.clearing(target)
+            app.statusMessage = "\(target.name) uses its real location again."
             return true
         }
-        log("clear", status: succeeded == true ? "succeeded" : "failed", target: target, mechanism: mechanism, detail: "")
-        if succeeded == true {
-            if lastSimulatedTarget == target { lastSimulatedTarget = nil }
-            app.statusMessage = "\(target.name) uses its real location again."
-        }
+        cleanup = cleanup.recordingClearFailure(on: target, message: failureMessage ?? "Location cleanup did not complete. Try Clear again.")
+        app.statusMessage = "\(target.name)'s location cleanup is unresolved. Try Clear again."
+        return false
+    }
+
+    private func presentUntrackedTarget(app: AppModel, target: DeviceTarget) {
+        app.present(ToolkitError(.invalidInput, message: "This session has no captured location cleanup for \(target.name).", recovery: "Use Clear beside a retained location target.", technicalDetail: nil))
+    }
+
+    private func finishClear() {
+        isClearing = false
+        let waiters = clearWaiters
+        clearWaiters = []
+        for waiter in waiters { waiter.resume() }
     }
 
     // MARK: Routes
@@ -178,13 +252,13 @@ final class LocationModel {
         let speed = speedKmh / 3.6
         let interval = Double(routeIntervalSeconds)
         let mechanism = controller.mechanism(for: target).rawValue
+        cleanup = cleanup.capturing(target)
         let succeeded = await app.run("Start simulated route", workspace: .location, target: target, transport: mechanism) { _ in
             try await controller.startRoute(waypoints.map { ($0.latitude, $0.longitude) }, speedMetresPerSecond: speed, intervalSeconds: interval, on: target)
             return true
         }
         log("route", status: succeeded == true ? "succeeded" : "failed", target: target, mechanism: mechanism, coordinates: waypoints.first, detail: "\(waypoints.count) waypoints at \(Int(speedKmh)) km/h")
         if succeeded == true {
-            lastSimulatedTarget = target
             app.statusMessage = "\(target.name) is moving along the route."
         }
     }
@@ -205,7 +279,7 @@ final class LocationModel {
     var isPlaying: Bool { playbackTask != nil }
 
     func startPlayback(app: AppModel, target: DeviceTarget) {
-        guard playbackTask == nil, !isClearing, !isMutating else {
+        guard playbackTask == nil, !isClearing, !isMutating, !isTerminating else {
             app.present(ToolkitError.invalidInput("A location operation is still running or stopping. Wait for it to finish before starting playback."))
             return
         }
@@ -221,7 +295,7 @@ final class LocationModel {
         let id = UUID()
         playbackID = id
         playbackTarget = target
-        lastSimulatedTarget = target
+        cleanup = cleanup.capturing(target)
         playbackOutcome = nil
         let mechanism = app.executor.location.mechanism(for: target).rawValue
         log("gpx-play", status: "started", target: target, mechanism: mechanism, coordinates: inspection.firstPoint, gpx: inspection, detail: "\(inspection.trackPointCount) points")
@@ -275,11 +349,11 @@ final class LocationModel {
     private func recordPlaybackWrite(id: UUID, target: DeviceTarget, index: Int, total: Int) {
         guard playbackID == id else { return }
         playbackProgress = (index, total)
-        lastSimulatedTarget = target
+        cleanup = cleanup.capturing(target)
     }
 
     private func beginMutation(app: AppModel) -> Bool {
-        guard !isClearing, !isMutating, !isPlaying else {
+        guard !isClearing, !isMutating, !isPlaying, !isTerminating else {
             app.present(ToolkitError.invalidInput("A location operation is still running or stopping. Wait for it to finish before changing location."))
             return false
         }

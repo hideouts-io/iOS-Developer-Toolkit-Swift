@@ -53,6 +53,8 @@ struct IOSDeveloperToolkitApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel?
+    @MainActor private var terminationTask: Task<Void, Never>?
+    @MainActor private var isConfirmingTermination = false
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         MainActor.assumeIsolated {
@@ -65,6 +67,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
             guard let model else { return .terminateNow }
+            guard terminationTask == nil else { return .terminateLater }
+            guard !isConfirmingTermination else { return .terminateCancel }
+            isConfirmingTermination = true
+            defer { isConfirmingTermination = false }
             let busy = !model.operations.isEmpty || model.firmware.isInstalling || model.logs.sessions.contains { $0.state.isActive }
             let decision = FirmwareTerminationPolicy.decision(critical: model.firmware.terminationBlocked, busy: busy)
             if decision == .deny {
@@ -87,18 +93,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 explainFirmwareWriting()
                 return .terminateCancel
             }
-            if model.firmware.isInstalling {
-                Task { @MainActor in
-                    guard await model.firmware.cancelForTermination() else {
-                        self.explainFirmwareWriting()
-                        sender.reply(toApplicationShouldTerminate: false)
-                        return
-                    }
-                    sender.reply(toApplicationShouldTerminate: self.finishTermination(model) == .terminateNow)
-                }
-                return .terminateLater
+            // Refuse new location writes before any firmware or cleanup await can yield.
+            model.location.beginTermination()
+            terminationTask = Task { @MainActor in
+                let ready = await self.finishTermination(model)
+                if !ready { model.location.cancelTermination() }
+                sender.reply(toApplicationShouldTerminate: ready)
+                self.terminationTask = nil
             }
-            return finishTermination(model)
+            return .terminateLater
         }
     }
 
@@ -112,27 +115,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor
-    private func finishTermination(_ model: AppModel) -> NSApplication.TerminateReply {
+    private func finishTermination(_ model: AppModel) async -> Bool {
         guard !model.firmware.terminationBlocked else {
             explainFirmwareWriting()
-            return .terminateCancel
+            return false
         }
-        if let target = model.location.lastSimulatedTarget {
-            // Leave devices as we found them: clear a location this session simulated.
-            let controller = model.executor.location
-            let semaphore = DispatchSemaphore(value: 0)
-            Task.detached {
-                try? await controller.clear(on: target)
-                semaphore.signal()
-            }
-            _ = semaphore.wait(timeout: .now() + 8)
+        if model.firmware.isInstalling, !(await model.firmware.cancelForTermination()) {
+            explainFirmwareWriting()
+            return false
         }
         guard !model.firmware.terminationBlocked else {
             explainFirmwareWriting()
-            return .terminateCancel
+            return false
+        }
+        guard await model.location.clearAllForTermination(app: model) else {
+            showLocationCleanupFailureWithoutWindow(model)
+            return false
+        }
+        guard !model.firmware.terminationBlocked else {
+            explainFirmwareWriting()
+            return false
+        }
+        // A new pre-writing installation may have started while location cleanup awaited I/O.
+        if model.firmware.isInstalling, !(await model.firmware.cancelForTermination()) {
+            explainFirmwareWriting()
+            return false
+        }
+        guard !model.firmware.terminationBlocked else {
+            explainFirmwareWriting()
+            return false
+        }
+        guard !model.firmware.isInstalling else {
+            model.present(ToolkitError(.invalidInput, message: "A firmware installation started while quitting was waiting. The app will remain open.", recovery: "Wait for the installation to finish, then try quitting again.", technicalDetail: nil))
+            return false
         }
         model.stop()
-        return .terminateNow
+        return true
+    }
+
+    @MainActor
+    private func showLocationCleanupFailureWithoutWindow(_ model: AppModel) {
+        guard !NSApp.windows.contains(where: { $0.isVisible && $0.contentView != nil }),
+              let error = model.presentedError else { return }
+        let alert = NSAlert()
+        alert.messageText = error.title
+        alert.informativeText = [error.message, error.recovery].compactMap { $0 }.joined(separator: "\n\n")
+        alert.addButton(withTitle: "Keep Running")
+        alert.runModal()
     }
 }
 

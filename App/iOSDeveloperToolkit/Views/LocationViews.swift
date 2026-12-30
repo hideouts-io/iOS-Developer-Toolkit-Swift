@@ -102,17 +102,24 @@ struct LocationLabView: View {
                     .frame(width: 100)
                 }
             }
-            HStack {
-                Button("Set Location") { confirmSet() }
-                    .disabled(location.coordinates == nil || !canSimulate)
-                    .accessibilityIdentifier("set-location")
-                Button("Clear") { confirmClear() }
-                    .disabled(!canSimulate)
-            }
-            if let tracked = location.lastSimulatedTarget {
-                Label("\(tracked.name) is using a simulated location.", systemImage: "location.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+            Button("Set Location") { confirmSet() }
+                .disabled(location.coordinates == nil || !canSimulate)
+                .accessibilityIdentifier("set-location")
+            ForEach(location.cleanupTargets) { captured in
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("\(captured.target.shortLabel) may still need location cleanup.", systemImage: "location.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    if let failure = captured.clearFailure {
+                        Text(failure)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Button("Clear \(captured.target.shortLabel)") { clear(captured.target) }
+                        .disabled(location.isTerminating)
+                        .accessibilityIdentifier("clear-location-\(captured.id)")
+                }
             }
         }
     }
@@ -228,7 +235,7 @@ struct LocationLabView: View {
     }
 
     private var canSimulate: Bool {
-        guard let device = model.selectedDevice else { return false }
+        guard !model.location.isTerminating, let device = model.selectedDevice else { return false }
         return device.kind == .physical || device.kind == .simulator
     }
 
@@ -239,9 +246,8 @@ struct LocationLabView: View {
         }
     }
 
-    private func confirmClear() {
-        guard let device = model.selectedDevice else { return }
-        Task { await model.location.clear(app: model, target: device.target) }
+    private func clear(_ target: DeviceTarget) {
+        Task { await model.location.clear(app: model, target: target) }
     }
 
     private func confirmRoute() {
